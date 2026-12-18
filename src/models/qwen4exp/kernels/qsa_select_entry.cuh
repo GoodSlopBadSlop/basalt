@@ -18,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <mutex>
 
@@ -83,7 +84,27 @@ void qsa_block_scores_seg(const QsaSegTable& t, const float* q_idx, const int32_
         basalt::log::error("basalt", "qsa_block_scores_seg: unsupported indexer geometry or row count");
         core::end_engine(1);
     }
-    launch_pdl(block_scores_seg_kernel, dim3(256, (unsigned) ((nq + MQS - 1) / MQS)), dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, t, q_idx, steps,
+    // grid.x keeps about two key blocks per warp across the batch's largest sequence, with enough CTAs to cover the
+    // card's multiprocessors and capped so a long context does not oversubscribe; the per-pair arithmetic is fixed, so
+    // the grid only reassigns blocks to warps and the scores are bitwise identical at any grid.x. The floor never leaves
+    // warps short of key blocks: a warp past max_blocks/2 takes a second serialized block and that tail sets the whole
+    // grid's critical path (~38% slower near 4K cells), so a short floor is raised to one block a warp.
+    static std::atomic<int> sms_of[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); dev = 0; }
+    int sms = sms_of[dev].load(std::memory_order_acquire);
+    if (sms == 0) {
+        int v = 0;
+        cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev);
+        sms = v > 0 ? v : 64;
+        sms_of[dev].store(sms, std::memory_order_release);
+    }
+    const int64_t want = (max_blocks + 15) / 16;
+    const int64_t sms_floor = (int64_t) std::bit_ceil((uint64_t)(sms + sms / 2));   // ~1.5x the SM count, rounded up to a power of two
+    const int64_t one_per_warp = (max_blocks + SCORE_WARPS - 1) / SCORE_WARPS;   // grid.x for one key block a warp
+    const int64_t floor_gx = one_per_warp > sms_floor ? one_per_warp : sms_floor;
+    const int64_t gx = want < sms_floor ? floor_gx : (want > 2048 ? 2048 : want);
+    launch_pdl(block_scores_seg_kernel, dim3((unsigned) gx, (unsigned) ((nq + MQS - 1) / MQS)), dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, t, q_idx, steps,
                (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_seg: %s", cudaGetErrorString(e)); core::end_engine(1); }

@@ -700,6 +700,21 @@ add_executable(qsa_seg_parity tests/models/qwen4exp/kernels/qsa_seg_parity.cpp)
 target_include_directories(qsa_seg_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(qsa_seg_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME qsa_seg_parity COMMAND qsa_seg_parity 20)
+# the grid.x sizing rule the block scorer entry point uses is output-neutral: the same window launched at a spread of
+# grid.x is bitwise identical, the scores match a double-precision CPU reference, and the entry point equals the old
+# fixed grid.x = 256. Launches block_scores_seg_kernel directly, so this is a CUDA translation unit.
+add_executable(qsa_seg_grid_parity tests/models/qwen4exp/kernels/qsa_seg_grid_parity.cu)
+set_target_properties(qsa_seg_grid_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+target_include_directories(qsa_seg_grid_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(qsa_seg_grid_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME qsa_seg_grid_parity COMMAND qsa_seg_grid_parity)
+set_tests_properties(qsa_seg_grid_parity PROPERTIES TIMEOUT 600)
+# Microbench + ncu attribution harness for the production block scorer (block_scores_seg_kernel): runs it at a
+# configurable context on synthetic buffers, no reference. Not a ctest parity test, so no basalt_gpu_test.
+add_executable(qsa_scorer_bench tests/models/qwen4exp/kernels/qsa_scorer_bench.cu)
+set_target_properties(qsa_scorer_bench PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+target_include_directories(qsa_scorer_bench PRIVATE ${_gpu_include_directories})
+target_link_libraries(qsa_scorer_bench PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 add_executable(qsa_verify_attn_parity tests/models/qwen4exp/kernels/qsa_verify_attn_parity.cpp)
 target_include_directories(qsa_verify_attn_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(qsa_verify_attn_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
