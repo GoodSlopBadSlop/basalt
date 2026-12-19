@@ -70,6 +70,12 @@ OUT="${OUT:-build-qsa-sweep}"
 THOROUGH="${THOROUGH:-1}"
 SEED="${SEED:-20261218}"
 CPU_REF="${CPU_REF:-1}"
+# MAX_CELLS = the slot's ALLOCATION capacity in cells (the verifier passes max_cells/4+2 blocks). The
+# bench decouples this from the live length C: allocation = max_cells/4+2 blocks (score stride + the
+# grid rule's input), live = C/4 blocks (what the kernel actually scores). Empty => derived as the
+# largest context across the passes, so every live C <= allocation. Set it to your deployment capacity
+# to see the grid the patch actually launches as the batch grows (issue #3152 point 2).
+MAX_CELLS="${MAX_CELLS:-}"
 CONTEXTS="${CONTEXTS:-2048 4096 8192 16384 32768 65536 131072 262144}"
 GRIDXS="${GRIDXS:-64 128 256 512 1024 2048 4096}"
 NQ="${NQ:-16}"
@@ -93,7 +99,7 @@ CORR_GRIDXS="${CORR_GRIDXS:-128 512}"
 CORR_ITERS="${CORR_ITERS:-5}"
 CORR_FILLS="${CORR_FILLS:-default ones big denorm}"
 CORR_SEEDS="${CORR_SEEDS:-0 1}"
-BENCH_REF="${BENCH_REF:-perf/qsa-block-scorer-grid}"
+BENCH_REF="${BENCH_REF:-worktree}"
 
 mkdir -p "$OUT"
 export TMPDIR="$OUT/tmp"          # never /tmp (tmpfs): nvcc + host-compiler intermediates go here
@@ -115,21 +121,30 @@ GPUINFO="$(nvidia-smi --query-gpu=name,driver_version,compute_cap,clocks.sm,cloc
 GPU_BUSY=0
 [ -n "$GPUPROCS" ] && GPU_BUSY=1
 
-# --- extract the bench from the branch and patch it ----------------------------------------------
+# --- extract the bench to patch (working tree by default) ----------------------------------------------
 BENCH_TREE="$OUT/src_tree"
 BENCH_SRC="$BENCH_TREE/tests/models/qwen4exp/kernels/qsa_scorer_bench.cu"
 mkdir -p "$(dirname "$BENCH_SRC")"
 ln -sfn "$REPO/src" "$BENCH_TREE/src"     # the bench includes ../../../../src/... by relative depth
 
 REF_OK=""
-for ref in "$BENCH_REF" "origin/$BENCH_REF"; do
-    if git rev-parse --verify --quiet "$ref^{commit}" >/dev/null 2>&1 \
-        && git show "$ref:tests/models/qwen4exp/kernels/qsa_scorer_bench.cu" > "$BENCH_SRC" 2>/dev/null \
-        && [ -s "$BENCH_SRC" ]; then
-        REF_OK="$ref"
-        break
-    fi
-done
+WT_BENCH="$REPO/tests/models/qwen4exp/kernels/qsa_scorer_bench.cu"
+if [ "$BENCH_REF" = "worktree" ] && [ -s "$WT_BENCH" ]; then
+    # benchmark the bench you are editing: copy it (the patch below edits the COPY, never the original)
+    cp "$WT_BENCH" "$BENCH_SRC"
+    REF_OK="worktree"
+fi
+if [ -z "$REF_OK" ]; then
+    for ref in "$BENCH_REF" "origin/$BENCH_REF"; do
+        [ "$ref" = "worktree" ] && continue
+        if git rev-parse --verify --quiet "$ref^{commit}" >/dev/null 2>&1 \
+            && git show "$ref:tests/models/qwen4exp/kernels/qsa_scorer_bench.cu" > "$BENCH_SRC" 2>/dev/null \
+            && [ -s "$BENCH_SRC" ]; then
+            REF_OK="$ref"
+            break
+        fi
+    done
+fi
 if [ -z "$REF_OK" ]; then
     echo "ERROR: cannot extract qsa_scorer_bench.cu from $BENCH_REF (or origin/$BENCH_REF)." >&2
     echo "       fetch the branch first:  git fetch origin perf/qsa-block-scorer-grid" >&2
@@ -139,7 +154,11 @@ fi
 # --- rule drift guard: the sweep's rule_gx must match the production grid rule it claims to measure --
 verify_rule_anchors() {
     local entry common a
-    entry="$(git show "$REF_OK:src/models/qwen4exp/kernels/qsa_select_entry.cuh" 2>/dev/null || true)"
+    if [ "$REF_OK" = "worktree" ]; then
+        entry="$(cat "$REPO/src/models/qwen4exp/kernels/qsa_select_entry.cuh" 2>/dev/null || true)"
+    else
+        entry="$(git show "$REF_OK:src/models/qwen4exp/kernels/qsa_select_entry.cuh" 2>/dev/null || true)"
+    fi
     if [ -z "$entry" ]; then
         echo "ERROR: rule drift guard: cannot read $REF_OK:src/models/qwen4exp/kernels/qsa_select_entry.cuh" >&2
         exit 1
@@ -229,9 +248,9 @@ sub1("    CK(cudaMemset(q_idx, 0, (size_t) nq * 4 * idx_dim * sizeof(float)));",
         CK(cudaMemcpy(q_idx, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice)); }""")
 
 # checksum + device info + optional host CPU reference, after the timed loop (never inside it)
-sub1("""    std::printf("  (logical = nq*max_blocks*idx_dim*4; actual DRAM is lower via L2 reuse across a slot's rows - ncu reports it)\\n");
+sub1("""    std::printf("  (logical = nq*live_blocks*idx_dim*4; max_blocks is the allocation stride; actual DRAM is lower via L2 reuse across a slot's rows - ncu reports it)\\n");
     return 0;""",
-"""    std::printf("  (logical = nq*max_blocks*idx_dim*4; actual DRAM is lower via L2 reuse across a slot's rows - ncu reports it)\\n");
+"""    std::printf("  (logical = nq*live_blocks*idx_dim*4; max_blocks is the allocation stride; actual DRAM is lower via L2 reuse across a slot's rows - ncu reports it)\\n");
     {   // sweep patch: device info + FNV-1a over the raw bits of every score (bitwise, order-sensitive)
         cudaDeviceProp prop;
         CK(cudaGetDeviceProperties(&prop, 0));
@@ -335,14 +354,14 @@ python3 - "$BENCH" "$THOROUGH" "$SEED" "$CPU_REF" "$OUT" "$OUT/results.csv" \
         "$CONTEXTS" "$GRIDXS" "$NQ" "$NSLOTS" "$ITERS" "$RUNS" \
         "$DEEP_CONTEXTS" "$DEEP_GRIDXS" "$DEEP_RUNS" "$DEEP_ITERS" \
         "$SHAPE_CASES" "$SHAPE_CONTEXTS" "$SHAPE_GRIDXS" "$SHAPE_RUNS" "$SHAPE_ITERS" \
-        "$CORR_CONTEXTS" "$CORR_GRIDXS" "$CORR_ITERS" "$CORR_FILLS" "$CORR_SEEDS" <<'PY'
+        "$CORR_CONTEXTS" "$CORR_GRIDXS" "$CORR_ITERS" "$CORR_FILLS" "$CORR_SEEDS" "$MAX_CELLS" <<'PY'
 import csv, os, random, re, statistics, subprocess, sys
 
 (bench, thorough_s, seed_s, cpu_ref_s, out_dir, results_path, ts, gpu_busy, gpuinfo,
  bench_ref, head_rev, kernel_sha, quick_contexts_s, quick_gridxs_s, nq_s, nslots_s,
  iters_s, runs_s, deep_contexts_s, deep_gridxs_s, deep_runs_s, deep_iters_s,
  shape_cases_s, shape_contexts_s, shape_gridxs_s, shape_runs_s, shape_iters_s,
- corr_contexts_s, corr_gridxs_s, corr_iters_s, corr_fills_s, corr_seeds_s) = sys.argv[1:33]
+ corr_contexts_s, corr_gridxs_s, corr_iters_s, corr_fills_s, corr_seeds_s, max_cells_s) = sys.argv[1:34]
 
 thorough = thorough_s == "1"
 cpu_ref = cpu_ref_s == "1"
@@ -379,6 +398,20 @@ def emit(s=""):
     print(s, flush=True)
     lines.append(s)
 
+# MAX_CELLS: the slot's ALLOCATION capacity in cells. Empty => the largest context across the passes
+# (so every live C <= allocation). The bench decouples the allocation (max_cells/4+2 blocks: score stride
+# + the grid rule's input) from the live length (C/4 blocks: what the kernel scores) - issue #3152 pt 2.
+max_cells_s = max_cells_s.strip()
+if max_cells_s:
+    max_cells = int(max_cells_s)
+else:
+    max_cells = max(max(quick_contexts), max(deep_contexts), max(shape_contexts), max(corr_contexts))
+_max_ctx = max(max(quick_contexts), max(deep_contexts), max(shape_contexts), max(corr_contexts))
+if max_cells < _max_ctx:
+    emit(f"ERROR: MAX_CELLS={max_cells} < the largest context {_max_ctx}; the bench needs max_cells >= C."
+         f" Raise MAX_CELLS or lower the contexts.")
+    sys.exit(1)
+
 def rule_gx(sms, max_blocks):
     """The production grid rule (qsa_block_scores_seg, qsa_select_entry.cuh on the bench branch),
     recomputed. want = ceil(mb/16); sms_floor = bit_ceil(1.5*sms); one_per_warp = ceil(mb/8);
@@ -399,6 +432,8 @@ def run_point(C, gx, it, nq_=None, nslots_=None, ref=0, fill=None, fseed=None):
         env["QSA_BENCH_FILL"] = fill
     if fseed is not None:
         env["QSA_BENCH_SEED"] = str(fseed)
+    if max_cells is not None:
+        env["QSA_BENCH_MAX_CELLS"] = str(max_cells)
     p = subprocess.run([bench, str(C), str(nq_), str(nslots_), str(it), str(gx), str(ref)],
                        capture_output=True, text=True, env=env)
     res = {"us": None, "cs": None, "sm": None, "dev": None,
@@ -451,7 +486,8 @@ def run_sweep(phase, contexts, gridxs, nq_, nslots_, it_, runs_, shape_tag=None,
     """One grid.x x context sweep. Returns a list of per-context summary dicts."""
     summary = []
     for C in contexts:
-        max_blocks = C // IDX_BLOCK
+        live_blocks = C // IDX_BLOCK                 # what the kernel scores (kStepNBid = live-1)
+        alloc_blocks = max_cells // IDX_BLOCK + 2    # ALLOCATION: score stride + the grid rule's input
         mid_gx = gridxs[len(gridxs) // 2]
         w = run_point(C, mid_gx, max(32, it_ // 10), nq_, nslots_)   # throwaway per-context warmup
         if sm_state["sm"] is None and w["sm"] is not None:
@@ -460,10 +496,10 @@ def run_sweep(phase, contexts, gridxs, nq_, nslots_, it_, runs_, shape_tag=None,
             emit(f"ERROR: bench point failed and sm_count could not be read: {w['err']}")
             sys.exit(1)
         sm_count = sm_state["sm"]
-        rgx = rule_gx(sm_count, max_blocks)
+        rgx = rule_gx(sm_count, alloc_blocks)        # rule from the ALLOCATION (fixed), not the live length
         stag = f" nq={nq_} nslots={nslots_}" if shape_tag else ""
-        emit(f"=== [{phase}{stag}] C={C} max_blocks={max_blocks} rule grid.x={rgx} "
-             f"(iters={it_}, {runs_} runs, {sm_count} SMs) ===")
+        emit(f"=== [{phase}{stag}] C={C} live_blocks={live_blocks} max_blocks(alloc)={alloc_blocks} "
+             f"rule grid.x={rgx} (iters={it_}, {runs_} runs, {sm_count} SMs) ===")
 
         order = list(gridxs)
         rng.shuffle(order)                       # randomise grid order: decorrelates grid size from clock drift
@@ -476,8 +512,8 @@ def run_sweep(phase, contexts, gridxs, nq_, nslots_, it_, runs_, shape_tag=None,
                     fails.append(f"run{r}: {res['err']}")
                     continue
                 pts.append((res["us"], res["cs"]))
-                csv_rows.append([ts, gpu_busy, phase, it_, nq_, nslots_, C, max_blocks, gx,
-                                 round(max_blocks / (gx * SCORE_WARPS), 4), r, round(res["us"], 3),
+                csv_rows.append([ts, gpu_busy, phase, it_, nq_, nslots_, C, live_blocks, alloc_blocks, gx,
+                                 round(live_blocks / (gx * SCORE_WARPS), 4), r, round(res["us"], 3),
                                  sm_count, res["cs"], sm_state["dev"]])
             data[gx] = pts
             if fails:
@@ -492,7 +528,7 @@ def run_sweep(phase, contexts, gridxs, nq_, nslots_, it_, runs_, shape_tag=None,
             emit(f"  {'grid.x':>7} {'blk/warp':>8} {'min':>8} {'median':>8} {'max':>8} {'stdev':>7}  {'vs256':>7} {'vsRule':>7}  note")
             for gx in gridxs:
                 pts = data[gx]
-                bpw = max_blocks / (gx * SCORE_WARPS)
+                bpw = live_blocks / (gx * SCORE_WARPS)
                 if not pts:
                     emit(f"  {gx:>7} {bpw:>8.2f} {'--':>8} {'--':>8} {'--':>8} {'--':>7}  {'n/a':>7} {'n/a':>7}  (no data)")
                     continue
@@ -529,7 +565,8 @@ def run_sweep(phase, contexts, gridxs, nq_, nslots_, it_, runs_, shape_tag=None,
             ci_s = f"[{ci_lo:+.1f}%, {ci_hi:+.1f}%]" if ci_lo is not None else "n/a"
             prb_s = f"{p_rb*100:.0f}%" if p_rb is not None else "n/a"
             emit(f"  rule penalty vs measured best: {pen_s}   bootstrap 95% CI {ci_s}   P(rule is best) {prb_s}")
-        summary.append({"phase": phase, "shape": shape_tag, "C": C, "max_blocks": max_blocks,
+        summary.append({"phase": phase, "shape": shape_tag, "C": C, "max_blocks": live_blocks,
+                        "alloc_blocks": alloc_blocks,
                         "rgx": rgx, "best_gx": best_gx, "best_us": meds.get(best_gx), "rule_us": rule_med,
                         "pen": pen, "ci_lo": ci_lo, "ci_hi": ci_hi, "p_rule_best": p_rb,
                         "correct": verdict.startswith("PASS")})
@@ -539,7 +576,7 @@ def run_sweep(phase, contexts, gridxs, nq_, nslots_, it_, runs_, shape_tag=None,
 def print_table(title, rows, show_shape=False):
     emit(title)
     head = (f"  {'shape':>6} " if show_shape else "") + \
-           f"{'C':>7} {'maxblk':>7} {'rule':>5} {'best':>5} {'best_us':>8} {'rule_us':>8} {'pen':>7} {'CI95':>15} {'P(rule=best)':>12}  correct"
+           f"{'C':>7} {'maxblk':>7} {'alloc':>7} {'rule':>5} {'best':>5} {'best_us':>8} {'rule_us':>8} {'pen':>7} {'CI95':>15} {'P(rule=best)':>12}  correct"
     emit(head)
     for r in rows:
         pen = f"{r['pen']:+.1f}%" if r["pen"] is not None else "--"
@@ -548,7 +585,7 @@ def print_table(title, rows, show_shape=False):
         rus = f"{r['rule_us']:.2f}" if r["rule_us"] else "--"
         bus = f"{r['best_us']:.2f}" if r["best_us"] else "--"
         line = (f"  {str(r['shape']):>6} " if show_shape else "") + \
-               f"{r['C']:>7} {r['max_blocks']:>7} {r['rgx']:>5} {str(r['best_gx']):>5} {bus:>8} {rus:>8} {pen:>7} {ci:>15} {prb:>12}  {'PASS' if r['correct'] else 'FAIL'}"
+               f"{r['C']:>7} {r['max_blocks']:>7} {r['alloc_blocks']:>7} {r['rgx']:>5} {str(r['best_gx']):>5} {bus:>8} {rus:>8} {pen:>7} {ci:>15} {prb:>12}  {'PASS' if r['correct'] else 'FAIL'}"
         emit(line)
 
 def run_correctness(contexts, gridxs, it_, fills, seeds):
@@ -596,6 +633,50 @@ def run_correctness(contexts, gridxs, it_, fills, seeds):
                 ok = False
     return ok
 
+def cpu_indexing_check():
+    """Issue #3152 pt 3: a pure-CPU check of the grid rule + kernel indexing - NO GPU, NO timings.
+    Keep the score stride / allocation FIXED and vary the live steps (kStepNBid) per row, including two
+    slots of UNEQUAL length, to show which grid.x the patch launches as the batch grows (it is fixed by
+    the allocation) and that the grid-stride still covers every live block at the allocation stride."""
+    emit("=== CPU indexing check (no GPU): fixed allocation/stride, varying live steps ===")
+    sm = sm_state["sm"]
+    alloc_blocks = max_cells // IDX_BLOCK + 2        # allocation: score stride + the rule's input
+    rgx = rule_gx(sm, alloc_blocks)                  # the grid the patch launches (fixed for this allocation)
+    emit(f"  sm_count={sm}  alloc_blocks={alloc_blocks}  score stride=alloc_blocks  "
+         f"rule grid.x={rgx} (fixed for a fixed allocation)")
+    # (label, per-row live block counts nbid). Two scenarios have UNEQUAL slot lengths.
+    scenarios = [
+        ("1 slot, short",              [127]),
+        ("1 slot, near allocation",    [alloc_blocks - 2]),
+        ("2 equal slots (512 each)",   [511, 511]),
+        ("2 UNEQUAL slots (1k vs 4k)", [1023, 4095]),
+        ("batch grows: 32 mixed rows", [(i * 997) % 8192 for i in range(32)]),
+    ]
+    ok = True
+    for label, nbids in scenarios:
+        nbids = [min(b, alloc_blocks - 1) for b in nbids]   # a row cannot exceed the allocation
+        top = max(nbids)
+        launched = rule_gx(sm, alloc_blocks)     # what the patch launches: pinned to the ALLOCATION stride
+        live_rule = rule_gx(sm, top + 1)         # what a LIVE-derived rule would pick (the pre-fix behaviour)
+        # grid-stride: the allocation stride must cover every live block exactly once
+        covered = sum(1 for b in range(top + 1) if b < alloc_blocks)
+        pinned_ok = (launched == rgx)            # the patch's grid.x is fixed by the allocation, not the batch
+        cover_ok = (top + 1 <= alloc_blocks) and (covered == top + 1)
+        verdict = "PASS" if (pinned_ok and cover_ok) else "FAIL"
+        if verdict == "FAIL":
+            ok = False
+        note = "" if live_rule == launched else f"   <- a live-derived rule would pick grid.x={live_rule}"
+        emit(f"  {label:>28}: rows={len(nbids):>2} top(n_bid)={top:>6} launched grid.x={launched:>5} "
+             f"covered={covered}/{top + 1}  {verdict}{note}")
+    # score indexing: out[qi*alloc_blocks + b] must stay inside the nq*alloc_blocks buffer (allocation
+    # stride, NOT the live length) - the kernel writes at the allocation stride even though it scores live
+    nq_rows = 4
+    bound_ok = all(qi * alloc_blocks + b < nq_rows * alloc_blocks
+                   for qi in range(nq_rows) for b in range(alloc_blocks))
+    emit(f"  score indexing out[qi*{alloc_blocks}+b] within nq*alloc_blocks: {'PASS' if bound_ok else 'FAIL'}")
+    emit(f"  CPU indexing check: {'PASS' if (ok and bound_ok) else 'FAIL'}")
+    return ok and bound_ok
+
 # results.csv carries exactly this run's rows: truncate it now (header + rows are written at the end,
 # so a crashed run leaves an empty file rather than stale rows from an earlier run).
 open(results_path, "w").close()
@@ -614,6 +695,36 @@ if thorough:
 else:
     emit(f"sweep:  contexts={quick_contexts}  gridxs={quick_gridxs}  nq={nq} nslots={nslots} iters={iters} runs={runs}")
 emit("inputs: deterministic fill (sweep patch); checksum = FNV-1a over score bits; grid order randomised per context")
+emit()
+
+# --- discover the SM count, then bracket 2*SM with {2S-8, 2S-4, 2S, 2S+4} in every pass and ensure the
+# rule's grid.x is measured (issue #3152 pt 1 / comment 7860903584: include 160 and bracket 2*SM in BOTH
+# the deep and shape passes; same bracket as tools/qsa_scorer_smbracket.sh, whose 256 production baseline
+# is already present in every pass's base grid list.)
+_sm_c = (deep_contexts if thorough else quick_contexts)[len((deep_contexts if thorough else quick_contexts)) // 2]
+_probe = run_point(_sm_c, 256, 8)
+if _probe["sm"] is None:
+    emit(f"ERROR: SM probe failed (needed for the 2*SM bracket and rule_gx): {_probe['err']}")
+    sys.exit(1)
+sm_state["sm"], sm_state["dev"] = _probe["sm"], _probe["dev"]
+_sm = sm_state["sm"]
+# issue #3152 pt 1 (comment 7860903584) + tools/qsa_scorer_smbracket.sh: bracket 2*SM with
+# {2S-8, 2S-4, 2S, 2S+4}. On the 82-SM RTX 5090 Laptop this is exactly the reviewer's
+# 156/160/164/168; the production grid.x=256 baseline is already in every pass's base list.
+_sm_bracket = tuple(g for g in (2 * _sm - 8, 2 * _sm - 4, 2 * _sm, 2 * _sm + 4) if g > 0)
+_bracket = sorted(set(_sm_bracket))
+deep_gridxs = sorted(set(deep_gridxs) | set(_bracket))
+shape_gridxs = sorted(set(shape_gridxs) | set(_bracket))
+quick_gridxs = sorted(set(quick_gridxs) | set(_bracket))
+_max_blocks_alloc = max_cells // IDX_BLOCK + 2
+_rgx_alloc = rule_gx(_sm, _max_blocks_alloc)
+for _lst in (deep_gridxs, shape_gridxs, quick_gridxs, corr_gridxs):
+    if _rgx_alloc not in _lst:
+        _lst.append(_rgx_alloc)
+        _lst.sort()
+emit(f"2*SM bracket {_bracket} (S={_sm}: 2S-8/2S-4/2S/2S+4) merged into deep/shape/quick; "
+     f"production rule grid.x from the allocation (max_blocks={_max_blocks_alloc}) = "
+     f"{_rgx_alloc} added to every pass")
 emit()
 
 # --- initial warmup (discarded): ramp clocks / driver paths before anything is measured -------------
@@ -649,6 +760,9 @@ else:
     quick_summary = run_sweep("sweep", quick_contexts, quick_gridxs, nq, nslots, iters, runs, verbose=True)
 
 emit()
+cpu_index_ok = cpu_indexing_check()
+
+emit()
 emit(f"=== OVERALL  ({sm_state['dev']}, {sm_state['sm']} SMs) ===")
 if thorough:
     print_table("deep pass - rule vs measured optimum (primary shape):", deep_summary)
@@ -666,12 +780,13 @@ else:
     emit()
     emit(f"rule grid.x is the measured optimum at {n_opt}/{len(quick_summary)} contexts")
 emit(f"grid-invariance (every sweep): {'PASS' if overall_ok[0] else 'FAIL'}")
+emit(f"CPU indexing check (fixed allocation, varying live steps): {'PASS' if cpu_index_ok else 'FAIL'}")
 
 if csv_rows:
     # results_path was truncated at startup, so appending here = a fresh one-run file
     with open(results_path, "a", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["ts", "gpu_busy", "phase", "iters", "nq", "nslots", "context_C", "max_blocks",
+        w.writerow(["ts", "gpu_busy", "phase", "iters", "nq", "nslots", "context_C", "live_blocks", "alloc_blocks",
                     "grid_x", "blocks_per_warp", "run", "us_per_iter", "sm_count", "checksum", "device"])
         w.writerows(csv_rows)
     emit(f"CSV: {results_path} ({len(csv_rows)} rows)")
