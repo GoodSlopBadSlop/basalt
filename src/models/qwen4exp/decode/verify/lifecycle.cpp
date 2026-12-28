@@ -112,6 +112,7 @@ Verifier::~Verifier() {
     }
     ple_async_stop();
     const OnDevice on_device(device_);
+    basalt::core::send_stats::exec_release(send_exec_);   // this verifier's send-stats event pair (per-instance), released under its device
     if (cs_) cudaStreamSynchronize(cs_);
     if (cm_) cudaStreamSynchronize(cm_);
     if (lz_s_) cudaStreamSynchronize(lz_s_);
