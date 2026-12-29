@@ -333,20 +333,25 @@ void sync_and_elapsed_failures_drop_their_window() {
 void incomplete_windows_are_counted_not_resolved() {
     std::thread t([] {
         ss::ExecEvents st;
-        // exec_begin ran but exec_end never did: the next exec_begin counts it dropped and starts fresh
+        // exec_begin ran but exec_end never did: the window failed before its drain, so the measurement is
+        // left open.  The next exec_begin's safety net counts it dropped and starts fresh - an unfinished
+        // measurement is never resolved and never silently forgotten.
         ss::exec_begin(st, nullptr);
         CHECK(st.active && st.a_recorded);
         ss::exec_begin(st, nullptr);
         CHECK(ssd::exec_dropped == 1);
         CHECK(st.active);
-        // a completed-but-unresolved measurement (a failed drain: the call sites skip resolve) is not counted
-        // dropped - the window itself failed, its span was never claimed
+        // a measurement that reached exec_end but was left open (never resolved, never aborted) is caught the
+        // same way: the safety net counts any measurement still active when the next window begins
         ss::exec_end(st, nullptr);
+        CHECK(st.active && st.b_recorded);
         ss::exec_begin(st, nullptr);
-        CHECK(ssd::exec_dropped == 1);
+        CHECK(ssd::exec_dropped == 2);
+        // a good window records normally
         ss::exec_end(st, nullptr);
         ss::exec_resolve(st);
-        CHECK(ssd::exec_recorded == 1);   // the completed window's sample is recorded; the unfinished one was dropped
+        ss::window_end();
+        CHECK(ssd::exec_recorded == 1);
     });
     t.join();
 }
@@ -397,7 +402,8 @@ void device_planned_windows_contribute_span_and_count() {
 void interleaved_verifiers_do_not_clobber() {
     // two verifier instances on one host thread - the tensor-parallel solo path runs the local and peer
     // verifiers' windows back to back - each owning its own ExecEvents.  Per-instance state must drop neither
-    // window and resolve both independently.
+    // window and resolve both independently; the two resolved samples stage into the one logical window, which
+    // window_end commits once.
     std::thread t([] {
         ss::ExecEvents local, peer;
         for (int64_t w = 0; w < 3; ++w) {
@@ -407,6 +413,7 @@ void interleaved_verifiers_do_not_clobber() {
             ss::exec_end(peer, nullptr);
             ss::exec_resolve(local);
             ss::exec_resolve(peer);
+            ss::window_end();                // one logical window commits both peers' staged samples
         }
         CHECK(ssd::exec_dropped == 0);              // interleaving drops neither instance's window
         CHECK(ssd::exec_recorded == 6);             // both instances resolved every window (3 windows x 2)
@@ -435,11 +442,12 @@ void repeated_init_teardown_does_not_leak_events() {
 }
 
 void tensor_parallel_peers_share_one_window_count() {
-    // Tensor-parallel: rank 1 and rank 0 share one host thread and each owns its event pair.  Both launch
-    // before either drains; rank 0 drives and resolves first but does not close, rank 1 resolves and closes
-    // last (execution.cpp gates window_end on tp_rank_ != 0).  The TP path plans no experts on the host, so
-    // no feed/expert is staged.  The window counters and the dump cadence must count logical windows, not the
-    // two peer completions, while exec records one sample per peer - the denominator stays per logical window.
+    // Tensor-parallel solo (execution.cpp): rank 1 and rank 0 share one host thread and each owns its event
+    // pair.  Both launch before either drains; each rank's run_end resolves its own sample, but neither closes
+    // the window - rank 0's run() calls window_end once after both run_end pass, so a rank whose peer failed
+    // never commits.  The TP path plans no experts on the host, so no feed/expert is staged.  The window
+    // counters and the dump cadence must count logical windows, not the two peer completions, while exec
+    // records one sample per peer - the denominator stays per logical window.
     StderrCapture cap;
     std::thread t([] {
         ss::ExecEvents rank1, rank0;
@@ -470,25 +478,28 @@ void tensor_parallel_peers_share_one_window_count() {
 void failed_window_rolls_back_and_leaks_nothing_into_the_next() {
     // A window whose terminal drain fails never reaches window_end, so its staged feed/expert samples must not
     // be reported and must not leak into the next window: the next exec_begin discards them.  The failed
-    // window's completed-but-unresolved event pair is not a drop and leaves no stale state - the next window
-    // reuses the events cleanly.  This is the "drain failed, the next window succeeds" path.
+    // window's completed event pair is abandoned by the call site's exec_abort - counted dropped exactly once,
+    // leaving no stale state - so the next window reuses the events cleanly and does not double-count the drop.
+    // This is the "drain failed, the next window succeeds" path.
     std::thread t([] {
         ss::ExecEvents st;
-        // failed window: feed/expert staged, exec completed, but the drain fails so resolve and window_end are skipped
+        // failed window: feed/expert staged, exec completed, but the drain fails so the call site aborts the
+        // measurement and skips resolve and window_end
         ss::exec_begin(st, nullptr);
         ss::feed_layer(30000);
         ss::expert_plan(1, 10, 1);
         ss::exec_end(st, nullptr);
-        // [the call site skips exec_resolve and window_end on a failed drain]
-        CHECK(ssd::t_feed_recorded == 1);       // staged, pending
+        ss::exec_abort(st);   // the call site's drain-failure path
+        CHECK(ssd::exec_dropped == 1);          // the abandoned measurement is counted dropped
+        CHECK(!st.active);                      // ... and leaves no open measurement
+        CHECK(ssd::t_feed_recorded == 1);       // the window's feed is still staged, pending
         CHECK(ssd::feed_recorded == 0);         // not committed to the interval
         CHECK(ssd::interval_windows == 0);      // not counted
-        CHECK(st.active && st.b_recorded);      // the measurement completed but was never resolved
         // the next window: exec_begin discards the failed window's staging and reuses the events
         ss::exec_begin(st, nullptr);
         CHECK(ssd::t_feed_recorded == 0);       // leftover feed discarded
         CHECK(ssd::t_expert_layers == 0);       // leftover expert discarded
-        CHECK(ssd::exec_dropped == 0);          // a completed-but-unresolved window is not a drop
+        CHECK(ssd::exec_dropped == 1);          // the abort already counted it: no double-count
         ss::feed_layer(40000);
         ss::expert_plan(2, 20, 1);
         ss::exec_end(st, nullptr);
@@ -521,8 +532,169 @@ void partial_event_creation_failure_cleans_up() {
         CHECK(st.active && st.a_recorded);
         ss::exec_end(st, nullptr);
         ss::exec_resolve(st);
+        ss::window_end();
         CHECK(ssd::exec_recorded == 1);
         CHECK(ssd::exec_dropped == 1);                         // still just the one failed creation
+    });
+    t.join();
+}
+
+void staged_samples_commit_only_on_window_end() {
+    // a resolved sample is staged, not committed: it reaches the interval counters only when window_end runs.
+    // This is the mechanism behind the fix - a window that resolves but never reaches window_end contributes
+    // nothing, so statistics are never reported for a window that ultimately failed.
+    std::thread t([] {
+        ss::ExecEvents st;
+        ss::exec_begin(st, nullptr);
+        ss::feed_layer(30000);
+        ss::exec_end(st, nullptr);
+        ss::exec_resolve(st);                 // drain succeeded: the sample is staged
+        CHECK(ssd::t_exec_recorded == 1);     // staged, pending
+        CHECK(ssd::t_feed_recorded == 1);
+        CHECK(ssd::exec_recorded == 0);       // not committed yet
+        CHECK(ssd::feed_recorded == 0);
+        CHECK(ssd::interval_windows == 0);
+        ss::window_end();                     // every check passed: commit
+        CHECK(ssd::exec_recorded == 1);
+        CHECK(ssd::feed_recorded == 1);
+        CHECK(ssd::interval_windows == 1);
+    });
+    t.join();
+}
+
+void window_failing_a_check_after_drain_commits_nothing() {
+    // the review's core scenario: the drain succeeds and the sample is resolved, but a window-integrity check
+    // after the drain (window_intact, ar_plan_intact, the PLE join, dm_end, the TP sync) fails, so the call
+    // site returns before window_end.  The staged sample is discarded by the next exec_begin - the failed
+    // window contributes no exec sample, no feed and no window count.
+    std::thread t([] {
+        ss::ExecEvents st;
+        ss::exec_begin(st, nullptr);
+        ss::feed_layer(30000);
+        ss::exec_end(st, nullptr);
+        ss::exec_resolve(st);                 // drain OK, sample staged
+        // [a window-integrity check fails here: the call site returns before window_end]
+        CHECK(ssd::t_exec_recorded == 1);     // staged, pending
+        CHECK(ssd::exec_recorded == 0);       // never committed
+        CHECK(ssd::interval_windows == 0);
+        // the next window discards the failed window's staging
+        ss::exec_begin(st, nullptr);
+        CHECK(ssd::t_exec_recorded == 0);
+        CHECK(ssd::t_feed_recorded == 0);
+        CHECK(ssd::exec_recorded == 0);       // still nothing committed
+        ss::feed_layer(40000);
+        ss::exec_end(st, nullptr);
+        ss::exec_resolve(st);
+        ss::window_end();
+        CHECK(ssd::exec_recorded == 1);       // only the successful window's sample
+        CHECK(ssd::interval_windows == 1);
+    });
+    t.join();
+}
+
+void abort_is_idempotent_and_counts_once() {
+    // exec_abort is the explicit terminal operation for a measurement the call site can no longer resolve.
+    // A repeated abort, or a resolve after an abort, is a no-op: the drop is counted exactly once and the
+    // next window neither double-counts it nor inherits state from it.
+    std::thread t([] {
+        ss::ExecEvents st;
+        ss::exec_begin(st, nullptr);
+        ss::exec_end(st, nullptr);
+        ss::exec_abort(st);
+        CHECK(ssd::exec_dropped == 1);
+        ss::exec_abort(st);                   // a second abort is a no-op
+        CHECK(ssd::exec_dropped == 1);        // ... not double-counted
+        ss::exec_resolve(st);                 // a resolve after an abort is a no-op
+        CHECK(ssd::exec_dropped == 1);
+        CHECK(!st.active && !st.a_recorded && !st.b_recorded);
+        // the next window measures cleanly and does not re-count the abort
+        ss::exec_begin(st, nullptr);
+        CHECK(ssd::exec_dropped == 1);
+        CHECK(st.active && st.a_recorded);
+        ss::exec_end(st, nullptr);
+        ss::exec_resolve(st);
+        ss::window_end();
+        CHECK(ssd::exec_recorded == 1);
+    });
+    t.join();
+}
+
+void failed_drain_aborts_the_measurement() {
+    // the call site's drain-failure path: cudaStreamSynchronize failed, so the end event may never complete
+    // and resolving would block on it (until the stall watchdog) or record a bogus sample.  The call site
+    // aborts instead - counted dropped, not resolved - and a later window measures cleanly.
+    std::thread t([] {
+        ss::ExecEvents st;
+        ss::exec_begin(st, nullptr);
+        ss::exec_end(st, nullptr);
+        // [cudaStreamSynchronize fails: the call site runs exec_abort, not exec_resolve]
+        ss::exec_abort(st);
+        CHECK(ssd::exec_dropped == 1);
+        CHECK(!st.active && !st.a_recorded && !st.b_recorded);
+        ss::exec_begin(st, nullptr);
+        CHECK(ssd::exec_dropped == 1);        // the abort counted it once: no double-count
+        ss::exec_end(st, nullptr);
+        ss::exec_resolve(st);
+        ss::window_end();
+        CHECK(ssd::exec_recorded == 1);
+    });
+    t.join();
+}
+
+void tp_batch_peers_commit_one_logical_window() {
+    // the tensor-parallel batch path (batch_execution.cpp): both peers launch before either drains, each owns
+    // its event pair, and a single window_end closes the one logical window for the pair.  Exec records one
+    // sample per peer; the window counter counts the logical window once, not once per peer.  The batch path
+    // plans no experts on the host, so no feed/expert is staged.
+    std::thread t([] {
+        ss::ExecEvents rank1, rank0;
+        for (int64_t w = 0; w < 3; ++w) {
+            ss::exec_begin(rank1, nullptr);   // rank 1 launches first, under its device
+            ss::exec_begin(rank0, nullptr);   // rank 0 launches
+            ss::exec_end(rank1, nullptr);     // both peers' window work queued
+            ss::exec_end(rank0, nullptr);
+            ss::exec_resolve(rank0);          // rank 0's drain succeeded
+            ss::exec_resolve(rank1);          // rank 1's drain succeeded
+            ss::window_end();                 // once per logical window, not once per peer
+        }
+        CHECK(ssd::windows == 3);             // 3 logical windows, not 6 (one per peer)
+        CHECK(ssd::exec_recorded == 6);       // 3 windows x 2 peers
+        CHECK(ssd::exec_dropped == 0);
+        CHECK(ssd::feed_recorded == 0);       // the batch path stages no host feed
+        CHECK(ssd::expert_layers == 0);       // nor any expert volume
+    });
+    t.join();
+}
+
+void tp_batch_excludes_a_failed_peer_and_window() {
+    // one peer's drain fails while the other's succeeds: the failed peer's measurement is aborted (counted
+    // dropped), the successful peer's sample is staged - but the window fails (the call site returns before
+    // window_end on a peer's drain error), so nothing is committed and the next window starts clean.
+    std::thread t([] {
+        ss::ExecEvents rank1, rank0;
+        // failed window: rank 0's drain succeeds, rank 1's fails
+        ss::exec_begin(rank1, nullptr);
+        ss::exec_begin(rank0, nullptr);
+        ss::exec_end(rank1, nullptr);
+        ss::exec_end(rank0, nullptr);
+        ss::exec_resolve(rank0);      // rank 0 drain OK: staged
+        ss::exec_abort(rank1);        // rank 1 drain failed: dropped
+        CHECK(ssd::exec_dropped == 1);
+        CHECK(ssd::t_exec_recorded == 1);   // rank 0's sample staged, pending
+        // [the call site sees rank 1's drain error and returns before window_end]
+        CHECK(ssd::exec_recorded == 0);     // nothing committed
+        // the next window: exec_begin discards the staged sample; both peers measure cleanly
+        ss::exec_begin(rank1, nullptr);
+        ss::exec_begin(rank0, nullptr);
+        CHECK(ssd::t_exec_recorded == 0);   // the failed window's staged sample discarded
+        CHECK(ssd::exec_dropped == 1);      // rank 1's abort counted once: no double-count
+        ss::exec_end(rank1, nullptr);
+        ss::exec_end(rank0, nullptr);
+        ss::exec_resolve(rank0);
+        ss::exec_resolve(rank1);
+        ss::window_end();
+        CHECK(ssd::exec_recorded == 2);     // both peers of the good window
+        CHECK(ssd::windows == 1);           // one logical window
     });
     t.join();
 }
@@ -547,6 +719,12 @@ int main() {
     tensor_parallel_peers_share_one_window_count();
     failed_window_rolls_back_and_leaks_nothing_into_the_next();
     partial_event_creation_failure_cleans_up();
+    staged_samples_commit_only_on_window_end();
+    window_failing_a_check_after_drain_commits_nothing();
+    abort_is_idempotent_and_counts_once();
+    failed_drain_aborts_the_measurement();
+    tp_batch_peers_commit_one_logical_window();
+    tp_batch_excludes_a_failed_peer_and_window();
 #endif
     if (g_fail) return 1;
     std::printf("send_stats_test: all passed\n");

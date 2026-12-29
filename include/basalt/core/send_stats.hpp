@@ -35,11 +35,13 @@
 // Reporting is interval-based: every kDumpEvery completed windows the accumulators are summed, logged and reset, so
 // each line covers the windows since the previous one.  No window is discarded as warmup - recording starts with the
 // first - and a reader who wants steady-state numbers skips the opening windows (first touches and pipeline fill)
-// themselves.  A window's feed and expert samples are staged while it runs and committed by its window_end, so a
-// window whose terminal drain fails - window_end never runs - contributes nothing: the next exec_begin discards its
-// staged samples, and it is not counted among the interval's windows.  A window is one decode window on one host
-// thread.  When tensor-parallel peers share that thread, each peer owns its event pair and resolves its own exec
-// sample, but window_end runs once for the pair, so the window counters count logical windows, not peers.
+// themselves.  A window's feed, exec and expert samples are staged while it runs and committed by its window_end,
+// which the call sites run only after every integrity check has passed.  A window that fails - its terminal drain
+// never completes, or a check after the drain fails - never reaches window_end, so it contributes nothing: the next
+// exec_begin discards its staged samples, and it is not counted among the interval's windows.  A window is one
+// decode window on one host thread.  When tensor-parallel peers share that thread, each peer owns its event pair and
+// resolves its own exec sample, but window_end runs once for the pair, so the window counters count logical
+// windows, not peers.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -97,10 +99,12 @@ inline thread_local int64_t feed_max_ns = 0;
 inline thread_local int64_t feed_hist[kFeedNumBuckets] = {};
 
 // exec: the window's GPU stream span (event-timed launch -> end of queued work).  One sample per resolved verifier
-// window, accumulated directly by exec_resolve (which the call sites run only after a successful drain), so a failed
-// window never contributes an exec sample and exec needs no staging of its own.
-inline thread_local int64_t exec_recorded = 0;    // windows counted in the current report interval
-inline thread_local int64_t exec_dropped = 0;     // windows whose measurement failed (event record/sync/elapsed)
+// window.  exec_resolve stages a resolved sample into the running window's pending samples and window_end commits
+// them only once the window has succeeded, so a window that fails any check - even after a successful drain - never
+// contributes a sample.  exec_dropped counts measurements abandoned before a sample could be staged (an event that
+// failed to record, a sync or elapsed that failed, or a drain that never completed).
+inline thread_local int64_t exec_recorded = 0;    // samples counted in the current report interval
+inline thread_local int64_t exec_dropped = 0;     // measurements abandoned before a sample could be staged
 inline thread_local int64_t exec_sum_ns = 0;
 inline thread_local int64_t exec_min_ns = -1;
 inline thread_local int64_t exec_max_ns = 0;
@@ -112,10 +116,11 @@ inline thread_local int64_t expert_vram_sum = 0;      // VRAM-resident groups
 inline thread_local int64_t expert_pcie_sum = 0;      // groups staged over PCIe (the bus send)
 inline thread_local int64_t expert_layers = 0;       // layers the plan volume was summed over
 
-// Per-window staging: the running window's feed and expert samples accumulate here and are committed to the interval
-// accumulators above by window_end only once the window has succeeded.  A window whose terminal drain fails never
-// reaches window_end, so its staged samples are discarded by the next exec_begin instead of being reported - a
-// failed window cannot contaminate a successful window's feed or expert statistics.
+// Per-window staging: the running window's feed, exec and expert samples accumulate here and are committed to the
+// interval accumulators above by window_end only once the window has succeeded.  A window that fails - its drain
+// never completes, or a check after the drain fails - never reaches window_end, so its staged samples are discarded
+// by the next exec_begin instead of being reported: a failed window cannot contaminate a successful window's
+// statistics.
 inline thread_local int64_t t_feed_recorded = 0;
 inline thread_local int64_t t_feed_sum_ns = 0;
 inline thread_local int64_t t_feed_min_ns = -1;
@@ -125,6 +130,11 @@ inline thread_local int64_t t_expert_entries_sum = 0;
 inline thread_local int64_t t_expert_vram_sum = 0;
 inline thread_local int64_t t_expert_pcie_sum = 0;
 inline thread_local int64_t t_expert_layers = 0;
+inline thread_local int64_t t_exec_recorded = 0;
+inline thread_local int64_t t_exec_sum_ns = 0;
+inline thread_local int64_t t_exec_min_ns = -1;
+inline thread_local int64_t t_exec_max_ns = 0;
+inline thread_local int64_t t_exec_hist[kExecNumBuckets] = {};
 
 // window framing: one exec sample and one expert-volume sum per window.
 inline thread_local int64_t windows = 0;            // completed windows (lifetime: the dump cadence)
@@ -160,10 +170,15 @@ inline void reset_window_staging() {
     t_expert_vram_sum = 0;
     t_expert_pcie_sum = 0;
     t_expert_layers = 0;
+    t_exec_recorded = 0;
+    t_exec_sum_ns = 0;
+    t_exec_min_ns = -1;
+    t_exec_max_ns = 0;
+    for (int i = 0; i < kExecNumBuckets; ++i) t_exec_hist[i] = 0;
 }
 
-// Merge the window's staged feed and expert samples into the interval accumulators and clear the staging for the
-// next window.  Called by window_end once the window has succeeded.
+// Merge the window's staged feed, exec and expert samples into the interval accumulators and clear the staging for
+// the next window.  Called by window_end once the window has succeeded.
 inline void commit_window_staging() {
     if (t_feed_recorded > 0) {
         feed_recorded += t_feed_recorded;
@@ -171,6 +186,13 @@ inline void commit_window_staging() {
         if (feed_min_ns < 0 || t_feed_min_ns < feed_min_ns) feed_min_ns = t_feed_min_ns;
         if (t_feed_max_ns > feed_max_ns) feed_max_ns = t_feed_max_ns;
         for (int i = 0; i < kFeedNumBuckets; ++i) feed_hist[i] += t_feed_hist[i];
+    }
+    if (t_exec_recorded > 0) {
+        exec_recorded += t_exec_recorded;
+        exec_sum_ns += t_exec_sum_ns;
+        if (exec_min_ns < 0 || t_exec_min_ns < exec_min_ns) exec_min_ns = t_exec_min_ns;
+        if (t_exec_max_ns > exec_max_ns) exec_max_ns = t_exec_max_ns;
+        for (int i = 0; i < kExecNumBuckets; ++i) exec_hist[i] += t_exec_hist[i];
     }
     expert_entries_sum += t_expert_entries_sum;
     expert_vram_sum += t_expert_vram_sum;
@@ -198,13 +220,15 @@ inline void feed_layer(int64_t feed_ns) {
 /// Begin event-timing the window's GPU execution on the owner's stream.  Records event A just before the window
 /// graph is launched.  Creates the owner's event pair lazily on first use, on the device current at this call
 /// (the call sites run under OnDevice).  `st` is the owner's per-instance event state.  Also starts the window's
-/// feed/expert staging: any samples left by a previous window that failed before its close are discarded here.
+/// feed/exec/expert staging: any samples left by a previous window that failed before its close are discarded here.
 /// Call sites gate it on enabled().
 inline void exec_begin(ExecEvents& st, cudaStream_t s) {
     using namespace detail;
     reset_window_staging();
-    // a previous window's measurement was left open (exec_end never ran): count it dropped, then start fresh
-    if (st.active && !st.b_recorded) ++exec_dropped;
+    // a previous window's measurement was left open - never resolved and never aborted (the window failed before
+    // its drain, or exec_end never ran): count it dropped, then start fresh.  A measurement the call site aborted
+    // (a failed drain) is already inactive, so this never double-counts it.
+    if (st.active) ++exec_dropped;
     st.a_recorded = false;
     st.b_recorded = false;
     st.active = false;
@@ -238,10 +262,12 @@ inline void exec_end(ExecEvents& st, cudaStream_t s) {
 }
 
 /// Resolve the window's GPU execution time: elapsed between the owner's events A and B.  Call after the terminal
-/// drain has returned (the stream is idle, so both events are complete).  Accumulates one exec sample per call into
-/// the thread-local exec accumulators - the call sites run it only after a successful drain, so a failed window
-/// never contributes a sample.  Each owning verifier resolves its own events; in tensor-parallel a logical window
-/// resolves one sample per peer while window_end runs once for the window.  Call sites gate it on enabled().
+/// drain has returned (the stream is idle, so both events are complete).  Stages one exec sample per call into the
+/// running window's pending samples; window_end commits them only once the window has succeeded, so a window that
+/// fails a check after this point never contributes a sample.  A measurement that cannot be resolved here (an event
+/// that never recorded, a failed sync or elapsed) is counted dropped.  Each owning verifier resolves its own
+/// events; in tensor-parallel a logical window resolves one sample per peer while window_end runs once for the
+/// window.  Call sites gate it on enabled().
 inline void exec_resolve(ExecEvents& st) {
     using namespace detail;
     if (!st.active) return;   // the measurement was invalidated (or never started): nothing to resolve
@@ -251,11 +277,26 @@ inline void exec_resolve(ExecEvents& st) {
     float ms = 0.0f;
     if (cudaEventElapsedTime(&ms, st.a, st.b) != cudaSuccess) { ++exec_dropped; return; }
     const int64_t ns = static_cast<int64_t>(static_cast<double>(ms) * 1e6);
-    ++exec_recorded;
-    exec_sum_ns += ns;
-    if (exec_min_ns < 0 || ns < exec_min_ns) exec_min_ns = ns;
-    if (ns > exec_max_ns) exec_max_ns = ns;
-    ++exec_hist[exec_bucket(ns / 1000)];
+    ++t_exec_recorded;
+    t_exec_sum_ns += ns;
+    if (t_exec_min_ns < 0 || ns < t_exec_min_ns) t_exec_min_ns = ns;
+    if (ns > t_exec_max_ns) t_exec_max_ns = ns;
+    ++t_exec_hist[exec_bucket(ns / 1000)];
+}
+
+/// Abandon a window's exec measurement that can no longer be resolved: the terminal drain failed, so the end event
+/// may never complete and resolving would block on it (until the stall watchdog) or record a bogus sample.  Counts
+/// the measurement dropped and clears its event state so nothing leaks into the next window.  Idempotent - a second
+/// call, or a later exec_resolve on the abandoned measurement, is a no-op - so the drop is counted exactly once.
+/// The call sites run it when the drain fails; a measurement left open by a window that fails even earlier is
+/// counted by the next exec_begin instead.  Call sites gate it on enabled().
+inline void exec_abort(ExecEvents& st) {
+    using namespace detail;
+    if (!st.active) return;   // already resolved, already aborted, or never started
+    st.active = false;
+    st.a_recorded = false;
+    st.b_recorded = false;
+    ++exec_dropped;
 }
 
 /// Release the owner's event pair.  Called from the owner's destructor under its device, so repeated verifier
@@ -284,12 +325,12 @@ inline void expert_plan(int64_t vram_groups, int64_t entries, int64_t pcie_group
     ++t_expert_layers;
 }
 
-/// Close the window: commit its staged feed and expert samples, bump the window counter and, every kDumpEvery
+/// Close the window: commit its staged feed, exec and expert samples, bump the window counter and, every kDumpEvery
 /// windows, emit the feed / exec / expert summary lines for that interval through log.hpp, then reset the interval
-/// accumulators.  Call once per logical window after the terminal drain - in tensor-parallel, once for the peers
-/// sharing the host thread, not once per peer.  The call sites run it only after a successful drain, so a failed
-/// window is never closed and its staged samples are discarded by the next exec_begin.  Call sites gate it on
-/// enabled().
+/// accumulators.  Call once per logical window after every integrity check has passed - in tensor-parallel, once
+/// for the peers sharing the host thread, not once per peer.  The call sites run it only on a fully successful
+/// window, so a window that fails its drain or any later check is never closed and its staged samples are discarded
+/// by the next exec_begin.  Call sites gate it on enabled().
 inline void window_end() {
     using namespace detail;
     commit_window_staging();

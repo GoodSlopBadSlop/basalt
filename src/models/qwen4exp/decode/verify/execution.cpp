@@ -194,6 +194,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         const bool ok0 = run_end(out, err);
         std::string err1;
         const bool ok1 = tp_peer_->run_end(nullptr, err1);
+        // Both ranks passed every check: close the send-stats window once for the pair, committing the exec
+        // samples both ranks staged.  Neither run_end closes a TP window - a rank whose peer failed must not
+        // commit the window - so the close happens here, after both results are known.  If either rank failed,
+        // the staged samples are discarded by the next window's exec_begin.
+        if (basalt::core::send_stats::enabled() && ok0 && ok1) basalt::core::send_stats::window_end();
         if (!ok0) return false;
         if (!ok1) { err = err1; return false; }
         return true;
@@ -612,14 +617,13 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_end(send_exec_, cs_);
     const cudaError_t se = cudaStreamSynchronize(cs_);
     gm.mark(-1);
-    // On a failed drain the terminal event never completes, so resolving would block on it (hang until the
-    // stall watchdog) and record a bogus sample: only a successful drain closes the send-stats window.
-    if (se == cudaSuccess && basalt::core::send_stats::enabled()) {   // send side: this window's GPU execution and expert send volume
-        basalt::core::send_stats::exec_resolve(send_exec_);
-        // Close the logical window once.  A tensor-parallel window is driven by rank 0's run(), which calls rank 1's
-        // run_end last, so only that closing run_end ends the window: interval_windows counts logical windows, not
-        // one increment per verifier.  A standalone verifier (tp_rank_ < 0) ends its own window.
-        if (tp_rank_ != 0) basalt::core::send_stats::window_end();
+    // On a failed drain the terminal event never completes, so resolving would block on it (hang until the stall
+    // watchdog) and record a bogus sample: a successful drain resolves the window's exec sample - staged now, but
+    // committed by window_end only after the checks below - and a failed drain abandons the measurement, counting
+    // it dropped so it is neither reported nor leaked into the next window.
+    if (basalt::core::send_stats::enabled()) {
+        if (se == cudaSuccess) basalt::core::send_stats::exec_resolve(send_exec_);
+        else basalt::core::send_stats::exec_abort(send_exec_);
     }
     const bool ple_ok = ple_async_join(err);
     const bool dm_ok = dm_end(err);
@@ -639,6 +643,9 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         return false;
     }
     if (!ar_plan_intact(err)) return false;
+    // The send-stats window closes at a success return below - after every check, the head sampling included - so
+    // a window that fails any of them is never committed.  A tensor-parallel window is closed by rank 0's run()
+    // once both ranks' run_end pass, so run_end closes only a standalone verifier's (tp_rank_ < 0) own window.
     if (fl_.do_ple && ple_dev_ != nullptr) {   // --exp ple_dev=2: the device's rows against the host's
         const size_t nf = (size_t) T * (size_t) g.n_embd;
         std::vector<float> dv(nf);
@@ -674,6 +681,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     // the position it samples, not to how the text was cut into windows, so a seed replays the same text whatever
     // the drafts were. Exact: a rejected row's draw is discarded, and no kept decision depends on a reused draw.
     if (le_ < g.n_layers || tp_rank_ == 1) {   // earlier stage or TP=2 rank 1: no host sampling or pick readback
+        if (basalt::core::send_stats::enabled() && tp_rank_ < 0) basalt::core::send_stats::window_end();
         ++windows;
         return true;
     }
@@ -695,6 +703,8 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     if (phase_.enabled) phase_.observe(reinterpret_cast<const int32_t*>(out), T);
     gm.mark(3);
+    // every check passed, the head sampling included: close the window, committing this window's staged samples.
+    if (basalt::core::send_stats::enabled() && tp_rank_ < 0) basalt::core::send_stats::window_end();
     ++windows;
     progress_at("decode");
     progress_beat();
