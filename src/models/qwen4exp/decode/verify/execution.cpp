@@ -187,10 +187,20 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (!run_begin(T, tokens, pos0, err)) {
             release_gpu_waits(5000);
             tp_peer_->release_gpu_waits(5000);
+            // the local measurement was invalidated by run_begin's own failure path; the peer's run_begin
+            // succeeded, so the peer's measurement is still open - invalidate it here
+            if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_abort(tp_peer_->send_exec_);
             return false;
         }
         if (served) served();
-        if (!commit_early(err)) return false;
+        if (!commit_early(err)) {
+            // both ranks launched: both measurements are open - neither run_end will run to resolve them
+            if (basalt::core::send_stats::enabled()) {
+                basalt::core::send_stats::exec_abort(send_exec_);
+                basalt::core::send_stats::exec_abort(tp_peer_->send_exec_);
+            }
+            return false;
+        }
         const bool ok0 = run_end(out, err);
         std::string err1;
         const bool ok1 = tp_peer_->run_end(nullptr, err1);
@@ -220,6 +230,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     for (Verifier* v = this; v != nullptr && !one_card; v = v->next_)
         if (!v->run_begin(T, tokens, pos0, err)) {
             release_from(this, v);
+            // the stages before v launched but never reached run_end: their measurements are open too (v's own
+            // was invalidated by run_begin's failure path)
+            if (basalt::core::send_stats::enabled())
+                for (Verifier* s = this; s != nullptr && s != v; s = s->next_)
+                    basalt::core::send_stats::exec_abort(s->send_exec_);
             return false;
         }
     void* u = user;
@@ -227,10 +242,16 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (one_card && !v->run_begin(T, tokens, pos0, err)) return false;
         if (!v->run_serve(pool, u, err)) {
             release_from(v, one_card ? v->next_ : nullptr);
+            // this stage launched but never reached run_end: its measurement is open
+            if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_abort(v->send_exec_);
             return false;
         }
         if (v->next_ == nullptr && served) served();
-        if (v->next_ == nullptr && !v->commit_early(err)) return false;
+        if (v->next_ == nullptr && !v->commit_early(err)) {
+            // this stage launched but never reached run_end: its measurement is open
+            if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_abort(v->send_exec_);
+            return false;
+        }
         if (!v->run_end(v->next_ == nullptr ? out : nullptr, err)) {
             release_from(v->next_, one_card ? v->next_ : nullptr);
             return false;
@@ -356,6 +377,9 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     ms_launch += ms_since(tl);
     if (le != cudaSuccess) {
         if (tail) { release_gpu_waits(5000); (void) peer_released(); }
+        // the window cannot run: invalidate the open measurement so the drop is counted here, not by the next
+        // exec_begin's safety net (the same invalidation the failed-drain path runs)
+        if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_abort(send_exec_);
         err = std::string("verify: launch: ") + cudaGetErrorString(le);
         return false;
     }
@@ -370,6 +394,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                 release_gpu_waits(5000);
                 if (tp_peer_ != nullptr) tp_peer_->release_gpu_waits(5000);
                 (void) peer_released();
+                if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_abort(send_exec_);
                 return false;
             }
             if (tp_peer_ != nullptr)
@@ -417,6 +442,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                 if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
                     release_gpu_waits(5000);
                     (void) peer_released();
+                    if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_abort(send_exec_);
                     return false;
                 }
                 ms_host += ms_since(tp);

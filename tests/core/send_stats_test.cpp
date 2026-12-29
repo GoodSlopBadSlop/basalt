@@ -369,6 +369,7 @@ void dropped_only_windows_still_report() {
     std::vector<std::string> exec = lines_with(cap.text(), "basalt send-exec:");
     CHECK(exec.size() == 1);
     if (exec.size() == 1) {
+        CHECK(field(exec[0], "windows") == "256");   // the interval's logical windows - the denominator
         CHECK(field(exec[0], "recorded") == "0");
         CHECK(field(exec[0], "dropped") == "256");
         CHECK(field(exec[0], "mean") == "0.0");   // no samples: zero, not garbage
@@ -468,7 +469,8 @@ void tensor_parallel_peers_share_one_window_count() {
     std::vector<std::string> exec = lines_with(cap.text(), "basalt send-exec:");
     CHECK(exec.size() == 1);   // one dump every kEvery logical windows
     if (exec.size() == 1) {
-        CHECK(field(exec[0], "recorded") == "512");   // 256 logical windows x 2 peers
+        CHECK(field(exec[0], "windows") == "256");    // 256 logical windows - the denominator recorded divides by
+        CHECK(field(exec[0], "recorded") == "512");   // 256 logical windows x 2 peers: two samples per window
         CHECK(field(exec[0], "dropped") == "0");
     }
     CHECK(lines_with(cap.text(), "basalt send-feed:").empty());    // the TP path stages no host feed
@@ -641,6 +643,54 @@ void failed_drain_aborts_the_measurement() {
     t.join();
 }
 
+void launch_failure_invalidates_the_open_measurement() {
+    // the launch-failure path at the call sites (execution.cpp run_begin, batch_execution.cpp): exec_begin ran
+    // (event A recorded) but the graph never launched, so no exec_end will run.  The call site aborts - counted
+    // dropped exactly once - and the next window starts cleanly without the safety net catching a stale
+    // measurement.  This is the "failed graph launch followed by successful execution" checklist item minus the
+    // GPU: the call-site pattern is what the test verifies.
+    std::thread t([] {
+        ss::ExecEvents st;
+        ss::exec_begin(st, nullptr);          // [event A recorded]
+        // [cudaGraphLaunch fails: the call site runs exec_abort, never exec_end]
+        ss::exec_abort(st);
+        CHECK(ssd::exec_dropped == 1);
+        CHECK(!st.active && !st.a_recorded && !st.b_recorded);
+        ss::exec_begin(st, nullptr);          // the next window: no stale measurement to catch
+        CHECK(ssd::exec_dropped == 1);        // ... the abort counted it once: no double-count
+        CHECK(st.active && st.a_recorded);
+        ss::exec_end(st, nullptr);
+        ss::exec_resolve(st);
+        ss::window_end();
+        CHECK(ssd::exec_recorded == 1);
+    });
+    t.join();
+}
+
+void teardown_with_an_open_measurement_counts_it_dropped() {
+    // an owner destroyed while its measurement is still open - its window failed without any call site's abort
+    // reaching it: exec_release counts it dropped instead of silently losing it (the safety net for the
+    // "verifier destroyed with an active measurement" checklist item)
+    std::thread t([] {
+        ss::ExecEvents st;
+        ss::exec_begin(st, nullptr);
+        CHECK(ssd::exec_dropped == 0);
+        ss::exec_release(st);   // the owner's destructor path with the measurement still open
+        CHECK(ssd::exec_dropped == 1);
+        CHECK(!st.active);
+        // a later owner on the same thread starts clean and measures normally
+        ss::ExecEvents st2;
+        ss::exec_begin(st2, nullptr);
+        CHECK(ssd::exec_dropped == 1);        // the released owner's drop counted once: no double-count
+        CHECK(st2.active);
+        ss::exec_end(st2, nullptr);
+        ss::exec_resolve(st2);
+        ss::window_end();
+        CHECK(ssd::exec_recorded == 1);
+    });
+    t.join();
+}
+
 void tp_batch_peers_commit_one_logical_window() {
     // the tensor-parallel batch path (batch_execution.cpp): both peers launch before either drains, each owns
     // its event pair, and a single window_end closes the one logical window for the pair.  Exec records one
@@ -723,6 +773,8 @@ int main() {
     window_failing_a_check_after_drain_commits_nothing();
     abort_is_idempotent_and_counts_once();
     failed_drain_aborts_the_measurement();
+    launch_failure_invalidates_the_open_measurement();
+    teardown_with_an_open_measurement_counts_it_dropped();
     tp_batch_peers_commit_one_logical_window();
     tp_batch_excludes_a_failed_peer_and_window();
 #endif

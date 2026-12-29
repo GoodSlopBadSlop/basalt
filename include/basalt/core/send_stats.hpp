@@ -38,7 +38,9 @@
 // themselves.  A window's feed, exec and expert samples are staged while it runs and committed by its window_end,
 // which the call sites run only after every integrity check has passed.  A window that fails - its terminal drain
 // never completes, or a check after the drain fails - never reaches window_end, so it contributes nothing: the next
-// exec_begin discards its staged samples, and it is not counted among the interval's windows.  A window is one
+// exec_begin discards its staged samples, and it is not counted among the interval's windows.  A window that
+// fails even earlier - its launch, PLE gather, feed loop or serve step fails - invalidates its measurement at the
+// failing call site (exec_abort), counted dropped there.  A window is one
 // decode window on one host thread.  When tensor-parallel peers share that thread, each peer owns its event pair and
 // resolves its own exec sample, but window_end runs once for the pair, so the window counters count logical
 // windows, not peers.
@@ -225,9 +227,10 @@ inline void feed_layer(int64_t feed_ns) {
 inline void exec_begin(ExecEvents& st, cudaStream_t s) {
     using namespace detail;
     reset_window_staging();
-    // a previous window's measurement was left open - never resolved and never aborted (the window failed before
-    // its drain, or exec_end never ran): count it dropped, then start fresh.  A measurement the call site aborted
-    // (a failed drain) is already inactive, so this never double-counts it.
+    // a previous window's measurement was left open - never resolved and never aborted: count it dropped, then
+    // start fresh.  This is the safety net - the call sites invalidate their measurements at every early exit -
+    // so a measurement the call site aborted (a failed drain or early exit) is already inactive and this never
+    // double-counts it.
     if (st.active) ++exec_dropped;
     st.a_recorded = false;
     st.b_recorded = false;
@@ -284,12 +287,13 @@ inline void exec_resolve(ExecEvents& st) {
     ++t_exec_hist[exec_bucket(ns / 1000)];
 }
 
-/// Abandon a window's exec measurement that can no longer be resolved: the terminal drain failed, so the end event
-/// may never complete and resolving would block on it (until the stall watchdog) or record a bogus sample.  Counts
+/// Abandon a window's exec measurement that can no longer be resolved: the window failed before it could drain -
+/// a failed launch, PLE gather, feed-loop spin or serve step - or its terminal drain failed, so the end event may
+/// never complete and resolving would block on it (until the stall watchdog) or record a bogus sample.  Counts
 /// the measurement dropped and clears its event state so nothing leaks into the next window.  Idempotent - a second
 /// call, or a later exec_resolve on the abandoned measurement, is a no-op - so the drop is counted exactly once.
-/// The call sites run it when the drain fails; a measurement left open by a window that fails even earlier is
-/// counted by the next exec_begin instead.  Call sites gate it on enabled().
+/// The call sites run it at every early exit after exec_begin, so the drop is counted where the window failed; the
+/// next exec_begin still checks for an open measurement as a safety net.  Call sites gate it on enabled().
 inline void exec_abort(ExecEvents& st) {
     using namespace detail;
     if (!st.active) return;   // already resolved, already aborted, or never started
@@ -301,8 +305,11 @@ inline void exec_abort(ExecEvents& st) {
 
 /// Release the owner's event pair.  Called from the owner's destructor under its device, so repeated verifier
 /// init/teardown neither leaks events nor leaves a dead owner's events behind.  Safe when the collector was off
-/// or no window ran (the events were never created).
+/// or no window ran (the events were never created).  An owner destroyed with a measurement still open - its
+/// window failed without any call site's abort reaching it - is abandoned: count it dropped so it is not
+/// silently lost.  The call sites' early-exit aborts make this a safety net, like exec_begin's.
 inline void exec_release(ExecEvents& st) {
+    if (st.active) ++detail::exec_dropped;   // an open measurement at teardown is abandoned, not resolved
     if (st.a) cudaEventDestroy(st.a);
     if (st.b) cudaEventDestroy(st.b);
     st.a = nullptr;
@@ -352,9 +359,12 @@ inline void window_end() {
     if (exec_recorded > 0 || exec_dropped > 0) {
         const double mean_us = exec_recorded > 0
             ? static_cast<double>(exec_sum_ns) / static_cast<double>(exec_recorded) / 1e3 : 0.0;
+        // windows= is the interval's logical-window count - the denominator that makes recorded readable: a
+        // tensor-parallel window resolves one exec sample per peer, so recorded runs up to two per window.
         log::info("basalt send-exec",
-                  "mono_s=%lld recorded=%lld dropped=%lld stream_span_us mean=%.1f min=%.1f max=%.1f hist_us=[%lld,%lld,%lld,%lld,%lld,%lld]",
-                  static_cast<long long>(mono_seconds()), static_cast<long long>(exec_recorded),
+                  "mono_s=%lld windows=%lld recorded=%lld dropped=%lld stream_span_us mean=%.1f min=%.1f max=%.1f hist_us=[%lld,%lld,%lld,%lld,%lld,%lld]",
+                  static_cast<long long>(mono_seconds()), static_cast<long long>(interval_windows),
+                  static_cast<long long>(exec_recorded),
                   static_cast<long long>(exec_dropped), mean_us,
                   exec_recorded > 0 && exec_min_ns >= 0 ? static_cast<double>(exec_min_ns) / 1e3 : 0.0,
                   static_cast<double>(exec_max_ns) / 1e3,
