@@ -413,13 +413,13 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
             raise_flag(h_flagB_, want);
         }
         *flag = want;
+        if (basalt::core::send_stats::enabled()) {   // send side: the CPU's feed latency (ring -> flag) and this layer's plan volume
+            basalt::core::send_stats::feed_layer(static_cast<int64_t> (ms_since(b) * 1e6));
+            basalt::core::send_stats::expert_plan(sink_.counts[0], sink_.counts[1], sink_.counts[2]);
+        }
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         const double pool_ms = ms_since(b);
         ms_pool += pool_ms;
-        if (basalt::core::send_stats::enabled()) {   // send side: the CPU's feed latency and this layer's plan volume
-            basalt::core::send_stats::feed_layer(static_cast<int64_t> (pool_ms * 1e6));
-            basalt::core::send_stats::expert_plan(sink_.counts[0], sink_.counts[1], sink_.counts[2]);
-        }
     }
     // the sampling is queued behind the window's graph before the host waits for it: the picks' launches overlap the graph's
     // tail instead of following its wait (the stream orders them; a window that fails is discarded whole, its picks with it)
