@@ -26,7 +26,9 @@ extern "C" {
 thread_local int g_fail_record = 0, g_fail_sync = 0, g_fail_elapsed = 0;
 thread_local int g_create_count = 0, g_destroy_count = 0;   // event lifecycle counts, for the leak check
 thread_local double g_elapsed_ms = 1.0;   // what cudaEventElapsedTime reports, in ms
+thread_local int g_fail_create_at = 0;    // fail cudaEventCreate at this 1-based call index in this thread (0 = never)
 cudaError_t __wrap_cudaEventCreate(cudaEvent_t* e) {
+    if (g_create_count + 1 == g_fail_create_at) return cudaErrorMemoryAllocation;
     *e = reinterpret_cast<cudaEvent_t>(uintptr_t(0x1));
     ++g_create_count;
     return cudaSuccess;
@@ -431,6 +433,99 @@ void repeated_init_teardown_does_not_leak_events() {
     });
     t.join();
 }
+
+void tensor_parallel_peers_share_one_window_count() {
+    // Tensor-parallel: rank 1 and rank 0 share one host thread and each owns its event pair.  Both launch
+    // before either drains; rank 0 drives and resolves first but does not close, rank 1 resolves and closes
+    // last (execution.cpp gates window_end on tp_rank_ != 0).  The TP path plans no experts on the host, so
+    // no feed/expert is staged.  The window counters and the dump cadence must count logical windows, not the
+    // two peer completions, while exec records one sample per peer - the denominator stays per logical window.
+    StderrCapture cap;
+    std::thread t([] {
+        ss::ExecEvents rank1, rank0;
+        for (int64_t w = 0; w < kEvery; ++w) {
+            ss::exec_begin(rank1, nullptr);   // rank 1's run_begin launches first
+            ss::exec_begin(rank0, nullptr);   // rank 0's run_begin
+            ss::exec_end(rank0, nullptr);     // rank 0 drains and resolves - it drives, so it does not close
+            ss::exec_resolve(rank0);
+            ss::exec_end(rank1, nullptr);     // rank 1 drains, resolves, and closes the logical window last
+            ss::exec_resolve(rank1);
+            ss::window_end();                 // once per logical window, not once per peer
+        }
+        CHECK(ssd::windows == kEvery);         // lifetime: kEvery logical windows, not 2*kEvery
+        CHECK(ssd::interval_windows == 0);      // dumped and reset at kEvery
+        CHECK(ssd::exec_recorded == 0);         // dumped and reset
+    });
+    t.join();
+    std::vector<std::string> exec = lines_with(cap.text(), "basalt send-exec:");
+    CHECK(exec.size() == 1);   // one dump every kEvery logical windows
+    if (exec.size() == 1) {
+        CHECK(field(exec[0], "recorded") == "512");   // 256 logical windows x 2 peers
+        CHECK(field(exec[0], "dropped") == "0");
+    }
+    CHECK(lines_with(cap.text(), "basalt send-feed:").empty());    // the TP path stages no host feed
+    CHECK(lines_with(cap.text(), "basalt send-expert:").empty());  // nor any expert volume
+}
+
+void failed_window_rolls_back_and_leaks_nothing_into_the_next() {
+    // A window whose terminal drain fails never reaches window_end, so its staged feed/expert samples must not
+    // be reported and must not leak into the next window: the next exec_begin discards them.  The failed
+    // window's completed-but-unresolved event pair is not a drop and leaves no stale state - the next window
+    // reuses the events cleanly.  This is the "drain failed, the next window succeeds" path.
+    std::thread t([] {
+        ss::ExecEvents st;
+        // failed window: feed/expert staged, exec completed, but the drain fails so resolve and window_end are skipped
+        ss::exec_begin(st, nullptr);
+        ss::feed_layer(30000);
+        ss::expert_plan(1, 10, 1);
+        ss::exec_end(st, nullptr);
+        // [the call site skips exec_resolve and window_end on a failed drain]
+        CHECK(ssd::t_feed_recorded == 1);       // staged, pending
+        CHECK(ssd::feed_recorded == 0);         // not committed to the interval
+        CHECK(ssd::interval_windows == 0);      // not counted
+        CHECK(st.active && st.b_recorded);      // the measurement completed but was never resolved
+        // the next window: exec_begin discards the failed window's staging and reuses the events
+        ss::exec_begin(st, nullptr);
+        CHECK(ssd::t_feed_recorded == 0);       // leftover feed discarded
+        CHECK(ssd::t_expert_layers == 0);       // leftover expert discarded
+        CHECK(ssd::exec_dropped == 0);          // a completed-but-unresolved window is not a drop
+        ss::feed_layer(40000);
+        ss::expert_plan(2, 20, 1);
+        ss::exec_end(st, nullptr);
+        ss::exec_resolve(st);
+        ss::window_end();
+        CHECK(ssd::feed_recorded == 1);         // only the successful window's feed committed
+        CHECK(ssd::feed_sum_ns == 40000);       // the failed window's 30000 was rolled back
+        CHECK(ssd::feed_min_ns == 40000 && ssd::feed_max_ns == 40000);
+        CHECK(ssd::expert_layers == 1);         // only the successful window's expert
+        CHECK(ssd::interval_windows == 1);      // only the successful window counted
+        CHECK(ssd::exec_recorded == 1);         // only the successful window's exec sample
+    });
+    t.join();
+}
+
+void partial_event_creation_failure_cleans_up() {
+    // exec_begin creates the owner's event pair lazily.  If the second create fails, the first must be
+    // destroyed and the pair left null - a partially initialized pair is never used or leaked - and the
+    // window is counted dropped.  The next window creates cleanly.
+    std::thread t([] {
+        ss::ExecEvents st;
+        g_fail_create_at = 2;   // the first create (a) succeeds, the second (b) fails
+        ss::exec_begin(st, nullptr);
+        CHECK(ssd::exec_dropped == 1);
+        CHECK(st.a == nullptr && st.b == nullptr);             // partial pair cleaned up
+        CHECK(!st.active && !st.a_recorded && !st.b_recorded);
+        g_fail_create_at = 0;
+        ss::exec_begin(st, nullptr);                           // the next window creates cleanly
+        CHECK(st.a != nullptr && st.b != nullptr);
+        CHECK(st.active && st.a_recorded);
+        ss::exec_end(st, nullptr);
+        ss::exec_resolve(st);
+        CHECK(ssd::exec_recorded == 1);
+        CHECK(ssd::exec_dropped == 1);                         // still just the one failed creation
+    });
+    t.join();
+}
 #endif
 
 }  // namespace
@@ -449,6 +544,9 @@ int main() {
     device_planned_windows_contribute_span_and_count();
     interleaved_verifiers_do_not_clobber();
     repeated_init_teardown_does_not_leak_events();
+    tensor_parallel_peers_share_one_window_count();
+    failed_window_rolls_back_and_leaks_nothing_into_the_next();
+    partial_event_creation_failure_cleans_up();
 #endif
     if (g_fail) return 1;
     std::printf("send_stats_test: all passed\n");

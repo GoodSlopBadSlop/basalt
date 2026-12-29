@@ -12,7 +12,8 @@
 //            and one just after the last piece of window work is queued, elapsed once the stream has drained.  This
 //            is the stream-ordered time between the two events; it can include GPU idle periods and spin-wait
 //            activity, so it is NOT exclusive GPU compute time.  It still separates "the GPU was running the window"
-//            from "the host waited", which the wall-clock drain cannot do on its own.
+//            from "the host waited", which the wall-clock drain cannot do on its own.  Each owning verifier resolves
+//            its own events, so a tensor-parallel window contributes one sample per peer.
 //   expert - the expert-cache send volume each window publishes: entries, VRAM-resident groups and PCIe-staged
 //            groups summed over the window's layers.  The volume of expert work sent to the GPU (the PCIe groups are
 //            the ones staged over the bus).  Elastic-KV/expert-cache churn itself is a serve-side (session-pool)
@@ -25,15 +26,20 @@
 // the expert denominators are never mixed across the two.
 //
 // Hot-path rules follow window_clock.hpp: thread-local plain adds, no locks, no allocations, no per-window syscall.
-// The window path pays one bool check per recorded sample while the collector is off; the clock reads, the event
-// records and the dump only run when --send-stats is set.  Each owning thread accumulates and dumps its own samples
-// (log lines never interleave, so several threads' lines stay readable).
+// With the collector off, the window path only evaluates the enabled() bools at the call sites - one before the
+// graph launch, one per layer around the feed/plan block, one before the terminal drain, and one around the
+// post-drain resolve and close - and runs no clock reads, no event creation or synchronization, and no dumps.  Each
+// owning thread accumulates and dumps its own samples (log lines never interleave, so several threads' lines stay
+// readable).
 //
 // Reporting is interval-based: every kDumpEvery completed windows the accumulators are summed, logged and reset, so
 // each line covers the windows since the previous one.  No window is discarded as warmup - recording starts with the
 // first - and a reader who wants steady-state numbers skips the opening windows (first touches and pipeline fill)
-// themselves.  A window whose terminal drain fails is the exception: its GPU span never completes, so it yields no
-// exec sample and is not counted among the interval's windows.
+// themselves.  A window's feed and expert samples are staged while it runs and committed by its window_end, so a
+// window whose terminal drain fails - window_end never runs - contributes nothing: the next exec_begin discards its
+// staged samples, and it is not counted among the interval's windows.  A window is one decode window on one host
+// thread.  When tensor-parallel peers share that thread, each peer owns its event pair and resolves its own exec
+// sample, but window_end runs once for the pair, so the window counters count logical windows, not peers.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -46,7 +52,10 @@
 
 namespace basalt::core::send_stats {
 
-/// Opt-in: --send-stats, applied before any work starts.  Off costs the window path one bool check per sample.
+/// Opt-in: --send-stats.  The flag is parsed once at startup (the flag table applied in flags.cpp) and diagnostics()
+/// is never written after that, so send_stats is immutable for the run and enabled() is a plain read - no atomic, no
+/// synchronization.  The collector functions assume the caller has checked enabled(); the checks live at the call
+/// sites (see the hot-path note above).
 inline bool enabled() {
     return basalt::core::diagnostics().send_stats;
 }
@@ -79,6 +88,7 @@ struct ExecEvents {
 
 namespace detail {
 
+// Interval accumulators: the current report interval's feed / exec / expert samples.  Reset on each dump.
 // feed: the CPU's per-layer doorbell send latency (ring observed -> flag raised).
 inline thread_local int64_t feed_recorded = 0;    // layers counted in the current report interval
 inline thread_local int64_t feed_sum_ns = 0;
@@ -86,7 +96,9 @@ inline thread_local int64_t feed_min_ns = -1;
 inline thread_local int64_t feed_max_ns = 0;
 inline thread_local int64_t feed_hist[kFeedNumBuckets] = {};
 
-// exec: the window's GPU stream span (event-timed launch -> end of queued work).
+// exec: the window's GPU stream span (event-timed launch -> end of queued work).  One sample per resolved verifier
+// window, accumulated directly by exec_resolve (which the call sites run only after a successful drain), so a failed
+// window never contributes an exec sample and exec needs no staging of its own.
 inline thread_local int64_t exec_recorded = 0;    // windows counted in the current report interval
 inline thread_local int64_t exec_dropped = 0;     // windows whose measurement failed (event record/sync/elapsed)
 inline thread_local int64_t exec_sum_ns = 0;
@@ -99,6 +111,20 @@ inline thread_local int64_t expert_entries_sum = 0;   // total expert entries th
 inline thread_local int64_t expert_vram_sum = 0;      // VRAM-resident groups
 inline thread_local int64_t expert_pcie_sum = 0;      // groups staged over PCIe (the bus send)
 inline thread_local int64_t expert_layers = 0;       // layers the plan volume was summed over
+
+// Per-window staging: the running window's feed and expert samples accumulate here and are committed to the interval
+// accumulators above by window_end only once the window has succeeded.  A window whose terminal drain fails never
+// reaches window_end, so its staged samples are discarded by the next exec_begin instead of being reported - a
+// failed window cannot contaminate a successful window's feed or expert statistics.
+inline thread_local int64_t t_feed_recorded = 0;
+inline thread_local int64_t t_feed_sum_ns = 0;
+inline thread_local int64_t t_feed_min_ns = -1;
+inline thread_local int64_t t_feed_max_ns = 0;
+inline thread_local int64_t t_feed_hist[kFeedNumBuckets] = {};
+inline thread_local int64_t t_expert_entries_sum = 0;
+inline thread_local int64_t t_expert_vram_sum = 0;
+inline thread_local int64_t t_expert_pcie_sum = 0;
+inline thread_local int64_t t_expert_layers = 0;
 
 // window framing: one exec sample and one expert-volume sum per window.
 inline thread_local int64_t windows = 0;            // completed windows (lifetime: the dump cadence)
@@ -122,27 +148,61 @@ inline int exec_bucket(int64_t us) {
     return b;
 }
 
+// Begin a window's staging, discarding anything a previous window left behind: a window that failed before its
+// close never committed or cleared its samples, so they must not leak into the next window.
+inline void reset_window_staging() {
+    t_feed_recorded = 0;
+    t_feed_sum_ns = 0;
+    t_feed_min_ns = -1;
+    t_feed_max_ns = 0;
+    for (int i = 0; i < kFeedNumBuckets; ++i) t_feed_hist[i] = 0;
+    t_expert_entries_sum = 0;
+    t_expert_vram_sum = 0;
+    t_expert_pcie_sum = 0;
+    t_expert_layers = 0;
+}
+
+// Merge the window's staged feed and expert samples into the interval accumulators and clear the staging for the
+// next window.  Called by window_end once the window has succeeded.
+inline void commit_window_staging() {
+    if (t_feed_recorded > 0) {
+        feed_recorded += t_feed_recorded;
+        feed_sum_ns += t_feed_sum_ns;
+        if (feed_min_ns < 0 || t_feed_min_ns < feed_min_ns) feed_min_ns = t_feed_min_ns;
+        if (t_feed_max_ns > feed_max_ns) feed_max_ns = t_feed_max_ns;
+        for (int i = 0; i < kFeedNumBuckets; ++i) feed_hist[i] += t_feed_hist[i];
+    }
+    expert_entries_sum += t_expert_entries_sum;
+    expert_vram_sum += t_expert_vram_sum;
+    expert_pcie_sum += t_expert_pcie_sum;
+    expert_layers += t_expert_layers;
+    reset_window_staging();
+}
+
 }  // namespace detail
 
 /// Record one layer's CPU doorbell feed latency: the host time from observing the layer's ring to raising its flag
 /// (nanoseconds).  The span is the host's whole send for the layer - the CPU expert pool computation, plan
 /// publication and (solo path) the PLE gather - not just the flag raise.  The GPU's spin kernel idles for exactly
-/// this long between the ring and the flag.  Call sites gate it on enabled().
+/// this long between the ring and the flag.  Staged into the running window's pending samples; window_end commits
+/// them only if the window succeeds.  Call sites gate it on enabled().
 inline void feed_layer(int64_t feed_ns) {
     using namespace detail;
-    ++feed_recorded;
-    feed_sum_ns += feed_ns;
-    if (feed_min_ns < 0 || feed_ns < feed_min_ns) feed_min_ns = feed_ns;
-    if (feed_ns > feed_max_ns) feed_max_ns = feed_ns;
-    ++feed_hist[feed_bucket(feed_ns / 1000)];
+    ++t_feed_recorded;
+    t_feed_sum_ns += feed_ns;
+    if (t_feed_min_ns < 0 || feed_ns < t_feed_min_ns) t_feed_min_ns = feed_ns;
+    if (feed_ns > t_feed_max_ns) t_feed_max_ns = feed_ns;
+    ++t_feed_hist[feed_bucket(feed_ns / 1000)];
 }
 
 /// Begin event-timing the window's GPU execution on the owner's stream.  Records event A just before the window
 /// graph is launched.  Creates the owner's event pair lazily on first use, on the device current at this call
-/// (the call sites run under OnDevice).  `st` is the owner's per-instance event state.  Call sites gate it on
-/// enabled().
+/// (the call sites run under OnDevice).  `st` is the owner's per-instance event state.  Also starts the window's
+/// feed/expert staging: any samples left by a previous window that failed before its close are discarded here.
+/// Call sites gate it on enabled().
 inline void exec_begin(ExecEvents& st, cudaStream_t s) {
     using namespace detail;
+    reset_window_staging();
     // a previous window's measurement was left open (exec_end never ran): count it dropped, then start fresh
     if (st.active && !st.b_recorded) ++exec_dropped;
     st.a_recorded = false;
@@ -178,8 +238,10 @@ inline void exec_end(ExecEvents& st, cudaStream_t s) {
 }
 
 /// Resolve the window's GPU execution time: elapsed between the owner's events A and B.  Call after the terminal
-/// drain has returned (the stream is idle, so both events are complete).  Accumulates one exec sample per window
-/// into the thread-local exec accumulators.  Call sites gate it on enabled().
+/// drain has returned (the stream is idle, so both events are complete).  Accumulates one exec sample per call into
+/// the thread-local exec accumulators - the call sites run it only after a successful drain, so a failed window
+/// never contributes a sample.  Each owning verifier resolves its own events; in tensor-parallel a logical window
+/// resolves one sample per peer while window_end runs once for the window.  Call sites gate it on enabled().
 inline void exec_resolve(ExecEvents& st) {
     using namespace detail;
     if (!st.active) return;   // the measurement was invalidated (or never started): nothing to resolve
@@ -210,23 +272,27 @@ inline void exec_release(ExecEvents& st) {
 }
 
 /// Record one layer's published expert-plan send volume: the VRAM-resident group count, the total expert-entry
-/// count, and the PCIe-staged group count (the sink's counts).  Summed over the window and reported as means.  Call
-/// sites gate it on enabled() and read sink_.counts after the plan is published.
-/// Every window contributes (the collector drops nothing); window_end divides by the interval's window count, so
-/// the means cover the interval.
+/// count, and the PCIe-staged group count (the sink's counts).  Summed over the window and reported as means.
+/// Staged into the running window's pending samples; window_end commits them only if the window succeeds.  Call
+/// sites gate it on enabled() and read sink_.counts after the plan is published.  Every successful window
+/// contributes; window_end divides by the interval's logical-window count, so the means cover the interval.
 inline void expert_plan(int64_t vram_groups, int64_t entries, int64_t pcie_groups) {
     using namespace detail;
-    expert_vram_sum += vram_groups;
-    expert_entries_sum += entries;
-    expert_pcie_sum += pcie_groups;
-    ++expert_layers;
+    t_expert_vram_sum += vram_groups;
+    t_expert_entries_sum += entries;
+    t_expert_pcie_sum += pcie_groups;
+    ++t_expert_layers;
 }
 
-/// Close the window: bump the window counter and, every kDumpEvery windows, emit the feed / exec / expert summary
-/// lines for that interval through log.hpp, then reset the interval accumulators.  Call once per window after the
-/// terminal drain.  Call sites gate it on enabled().
+/// Close the window: commit its staged feed and expert samples, bump the window counter and, every kDumpEvery
+/// windows, emit the feed / exec / expert summary lines for that interval through log.hpp, then reset the interval
+/// accumulators.  Call once per logical window after the terminal drain - in tensor-parallel, once for the peers
+/// sharing the host thread, not once per peer.  The call sites run it only after a successful drain, so a failed
+/// window is never closed and its staged samples are discarded by the next exec_begin.  Call sites gate it on
+/// enabled().
 inline void window_end() {
     using namespace detail;
+    commit_window_staging();
     ++windows;
     ++interval_windows;   // this completed window belongs to the current report interval
     if (windows % kDumpEvery != 0) return;

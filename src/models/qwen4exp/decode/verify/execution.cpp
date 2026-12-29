@@ -616,7 +616,10 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     // stall watchdog) and record a bogus sample: only a successful drain closes the send-stats window.
     if (se == cudaSuccess && basalt::core::send_stats::enabled()) {   // send side: this window's GPU execution and expert send volume
         basalt::core::send_stats::exec_resolve(send_exec_);
-        basalt::core::send_stats::window_end();
+        // Close the logical window once.  A tensor-parallel window is driven by rank 0's run(), which calls rank 1's
+        // run_end last, so only that closing run_end ends the window: interval_windows counts logical windows, not
+        // one increment per verifier.  A standalone verifier (tp_rank_ < 0) ends its own window.
+        if (tp_rank_ != 0) basalt::core::send_stats::window_end();
     }
     const bool ple_ok = ple_async_join(err);
     const bool dm_ok = dm_end(err);
