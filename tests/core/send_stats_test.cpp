@@ -16,19 +16,7 @@
 #include <thread>
 #include <vector>
 
-#ifdef _WIN32
-#include <io.h>
-#define SS_dup _dup
-#define SS_dup2 _dup2
-#define SS_fileno _fileno
-#define SS_close _close
-#else
-#include <unistd.h>
-#define SS_dup dup
-#define SS_dup2 dup2
-#define SS_fileno fileno
-#define SS_close close
-#endif
+#include "../platform/fd_redirect.hpp"
 
 #ifdef BASALT_TEST_SEND_STATS_MOCK
 // The event API is mocked wholesale: fake handles and no __real_ calls, so the test needs no GPU and no cudart.
@@ -80,13 +68,13 @@ class StderrCapture {
 public:
     StderrCapture() {
         file_ = std::tmpfile();
-        saved_ = SS_dup(2);
-        SS_dup2(SS_fileno(file_), 2);
+        saved_ = basalt::test::fd_dup(2);
+        basalt::test::fd_dup2(basalt::test::fd_fileno(file_), 2);
     }
     ~StderrCapture() {
-        SS_dup2(saved_, 2);
+        basalt::test::fd_dup2(saved_, 2);
         if (file_ != nullptr) std::fclose(file_);
-        if (saved_ >= 0) SS_close(saved_);
+        if (saved_ >= 0) basalt::test::fd_close(saved_);
     }
     std::string text() {
         std::fflush(stderr);
