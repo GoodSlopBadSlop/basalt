@@ -305,11 +305,7 @@ inline void exec_abort(ExecEvents& st) {
 
 /// Release the owner's event pair.  Called from the owner's destructor under its device, so repeated verifier
 /// init/teardown neither leaks events nor leaves a dead owner's events behind.  Safe when the collector was off
-/// or no window ran (the events were never created).  The destructor runs this before its stream syncs, so a
-/// record may still be outstanding then (a window that failed before its drain): that is safe by contract -
-/// cudaEventDestroy permits destroying an event before it is complete, the call does not block, and the driver
-/// releases the event's resources asynchronously when the record completes.  No stream waits on these events and
-/// the handles are nulled here, so nothing touches them afterwards.  An owner destroyed with a measurement still open - its
+/// or no window ran (the events were never created).  An owner destroyed with a measurement still open - its
 /// window failed without any call site's abort reaching it - is abandoned: count it dropped so it is not
 /// silently lost.  The call sites' early-exit aborts make this a safety net, like exec_begin's.
 inline void exec_release(ExecEvents& st) {
