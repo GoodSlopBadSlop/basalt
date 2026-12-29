@@ -112,6 +112,10 @@ Verifier::~Verifier() {
     }
     ple_async_stop();
     const OnDevice on_device(device_);
+    // the pair may be destroyed here, before the stream syncs below, while a record is still outstanding (a window
+    // that failed before its drain): cudaEventDestroy permits destroying an event before it is complete - the call
+    // does not block, and the driver releases the event's resources when the record completes.  No stream waits on
+    // these events, and exec_release nulls the handles, so nothing touches them afterwards.
     basalt::core::send_stats::exec_release(send_exec_);   // this verifier's send-stats event pair (per-instance), released under its device
     if (cs_) cudaStreamSynchronize(cs_);
     if (cm_) cudaStreamSynchronize(cm_);
