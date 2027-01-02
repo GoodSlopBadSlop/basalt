@@ -65,11 +65,12 @@ def check_forced_lookup(proc, rows):
     reply = [(i * 7919) % 30000 + 500 for i in range(128)]
     size = rows.stat().st_size
     ids = ",".join(map(str, prompt + reply))
-    # The continuation must still pass vocabulary validation before the gate takes sole ownership.
+    # The gate must still validate the continuation before it leaves the prompt.
     proc.stdin.write(f"GEN 129 score=64 ppl_score=0 {ids},2147483647\n")
     proc.stdin.flush()
-    if proc.stdout.readline().strip() != "ERR a token id is outside the vocabulary":
-        raise RuntimeError("invalid score continuation was not rejected")
+    reply_line = next((line.strip() for line in proc.stdout if line.startswith(("ERR", "T ", "DONE"))), "")
+    if reply_line != "ERR score: a token outside the vocabulary":
+        raise RuntimeError(f"invalid score continuation was not rejected: {reply_line!r}")
     proc.stdin.write(f"GEN 128 score=64 ppl_force=1 ppl_score=0 {ids}\n")
     proc.stdin.flush()
     tokens = []

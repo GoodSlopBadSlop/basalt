@@ -31,6 +31,8 @@ Flow Request::begin_quality_gate(const std::string& base, const std::string& out
     }
     if (req_score >= 0) {   // the prompt is the stream up to the first scored row; the rest is forced
         n = (decltype(n)) (req_score + 1);
+        // The gate owns the validated continuation. Only the prompt belongs in cache keys and suffix history.
+        ids.resize((size_t) n);
         max_new = (decltype(max_new)) (ppl->end() - ppl->first());
     }
     req_temperature = 0.0f;
@@ -65,8 +67,6 @@ Flow Request::prepare_prompt() {
     bad = false;
     for (int64_t t : ids) bad = bad || t < 0 || t >= runtime_.n_vocab;
     if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); return Flow::next; }
-    // The gate owns the validated continuation. Only the prompt belongs in cache keys and suffix history.
-    if (req_score >= 0) ids.resize((size_t) n);
     // An empty idle batch slot on a model that copies slot checkpoints defers KV backing until restore() checks for a
     // live slot prefix, so COW prefix sharing maps shared granules first without allocating and unmapping private VRAM.
     const int b = runtime_.solo_slot >= 0 ? runtime_.solo_slot : runtime_.admit_slot >= 0 ? runtime_.admit_slot : 0;
