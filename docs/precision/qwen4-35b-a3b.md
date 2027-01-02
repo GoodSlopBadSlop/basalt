@@ -52,7 +52,7 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 | Routed experts, MXFP8 pack (`--experts-mxfp8`) | MXFP8 (E4M3 codes, a UE8M0 scale per 32 values), rounded once from BF16, the scale bringing each block's largest magnitude within 448: 2.66% relative RMS against BF16 per matrix (Q8_0 0.56%, the published NVFP4 9.2%); a least-squared-error scale search gives the same codes. Decode reads them with bf16 activations, the prompt path with MXFP8 activations |
 | Routed experts (STQ PAIR1, layout v8) | 16x16 Hadamard-128 rotated PAIR1 trellis tiles (types 192..212 and 213..216, 1.00 to 4.00 bpw): fp32 activations with fp16x2 codebook decode and fp32 accumulation on GPU (`exl3_expert_grouped_v8_dev`), Hadamard-128 rotated integer activations on CPU, fused on-the-fly inner-basis FP16 block-MMA (`kExpShift = 6`, FP32 outer block folding and FP32 SwiGLU) on prompt ([prefill detail](qwen4-35b-a3b-prefill.md#stq-pair1-fused-prompt-path)) |
 | Routed experts (GGUF packs) | GGUF blocks kept as stored (e.g. `IQ4_XS` / `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0`): `q8_1` activations on the GPU grouped and device-planned decode tail kernels (`Q4_K` down covered on the tail at `2048 x 512`), fused int8 v2 prompt kernels (`IQ2`..`IQ4_XS`, `Q4_K`, `Q8_0` gate/up and `Q2_0`, `IQ4_NL`, `Q4_K`, `Q8_0` down) or MMQ, and `ggml` dot products on the CPU tier |
-| Dense projections (attention, GDN, QSA, shared expert), indexer q and k | int8 rows, one FP32 scale per row (amax / 127), the only copy of the layers' attention, GDN and shared-expert projections (`--dense-i8 only`); a pack built without it holds Q6_K or Q8_0. The prompt path runs Q8_0 on the int8 tensor cores, its 16-bit activations rounded per 32 values (amax / 127), and Q6_K as FP16 products |
+| Dense projections (attention, GDN, QSA, shared expert), indexer q and k | int8 rows, one FP32 scale per row (amax / 127), the only copy of the layers' attention, GDN and shared-expert projections (`--dense-i8 only`); a pack built without it holds Q6_K, Q8_0 or F16. The prompt path runs Q8_0 on the int8 tensor cores, its 16-bit activations rounded per 32 values (amax / 127), Q6_K dequantized to FP16, and F16 directly on the FP16 tensor cores |
 | Dense projections (STQ PAIR1, optional `meta.dense_stq`) | Optional pack-gated STQ-PAIR1 dense trunk (`attn_qkv`, `attn_gate`, `ssm_out`, `attn_q`, `attn_output`, `ffn_gate_shexp`, `ffn_up_shexp`, `ffn_down_shexp`, W16/W18) sharing `libstq_dense_kernels`: FP32/BF16 decode & verify, FP16 dequant + FP16 GEMM on prompt; reduces dense trunk weights by `658.0 MiB` (`2,606.0 -> 1,948.0 MiB`) at a measured paired cost of `+0.00565 ± 0.00059` KLD and `-0.263 ± 0.048` pp top-1 against `dense_i8` on the 417-conversation suite (`--kv fp16`, same `3.000 bpw` STQ experts). Refused in `--gpu-mode tensor`; single-GPU and `--gpu-mode peer` supported |
 | Router, GDN alpha/beta, indexer, PLE key/value | BF16 as stored |
 | Hyper-connection down and up matrices | E4M3 rows with one BF16 scale each (`hc_fp8`), rounded once from BF16, their only copy; the prompt path rounds its activations to E4M3 per token (amax / 448) |
@@ -332,3 +332,13 @@ basalt-bench --model Qwen4-35B-A3B-UD-IQ3_XXS.basalt --quality ref_qwen4_35b_ass
 python tools/quality_suite/score.py ref_qwen4_35b_assistant.safetensors \
   --basalt main/conv_*.txt --basalt2 head/conv_*.txt --role assistant --boot 2000
 ```
+
+### SSD-aware `--route-tail-skip` (NVFP4, 0% to ~82% disk spill)
+
+When all off-GPU experts fit in RAM (`--resident-budget-gib` unset, 0% disk spill), `--route-tail-skip` runs the exact `rank >= R`
+rule (`GREEDY IDENTICAL` at `R=7` and `R=5`, flat 4-leg RAM ABBA within `+0.4%..+1.4%`). When off-GPU experts spill to disk
+(~82% spill with `--expert-cache 100 --resident-budget-gib 3 --adapt-swaps 0`, 511 teacher-forced `--serve score_top=256` rows
+against flag-off), the progressive SSD-first budget lowers mean KLD and worst-case tail error across all ranks (`skip 7`:
+`0.4908 -> 0.3838`, `p99 8.22 -> 6.70`, `max 17.87 -> 9.67`, `top-1 78.9% -> 81.6%`; `skip 6`: `0.7085 -> 0.4449`,
+`p99 9.62 -> 5.40`, `max 18.14 -> 13.28`, `top-1 74.8% -> 78.9%`; `skip 5`: `0.7844 -> 0.7275`, `top-1 72.2% -> 74.6%`), with
+`skip 6` beating rank-only `skip 7` on mean KLD, `p99`, `max KLD`, and cold-SSD `prose` (`+24.7%` interleaved ABBA).

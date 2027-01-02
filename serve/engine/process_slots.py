@@ -6,6 +6,7 @@ import threading
 import time
 
 from serve.engine.errors import EngineDied, EngineError
+from serve.engine.id_text import write_ids
 from serve.prompt import PromptText
 from serve.engine.process_lines import request_err
 
@@ -123,7 +124,11 @@ class EngineSlots:
             res = free(fields)
             if on_done is not None:
                 on_done(res, received)
-        threading.Thread(target=wait, daemon=True).start()
+        try:
+            threading.Thread(target=wait, daemon=True).start()
+        except RuntimeError:
+            # No worker took ownership. Keep the slot reserved through BDONE or engine retirement.
+            wait()
         return None
 
     def _note_bdone(self, slot: int, f: list[str]):
@@ -283,6 +288,7 @@ class EngineSlots:
     BDONE_WAIT_S = 2.0   # a leaving consumer waits this long for its slot's BDONE (the request's draft counts)
 
     PASS_MIN = 2048   # a prompt read may give way until the reads that passed it, each at least this long, add up to its own
+    WAIT_MIN = 256    # what a request that passes a waiting one counts at least (_count_passed)
 
     def _ask_left(self, held: dict, size: int, adapter: str | None) -> None:
         """Ask the engine what it holds of a prompt (LEFT). It answers between two chunks of a read; until then the prompt
@@ -321,11 +327,15 @@ class EngineSlots:
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None, asked=None):
         """Wait for the control lines, yielding None heartbeats; False when cancelled. `plen`: the tokens left to read, the
         whole prompt while the engine has not answered (`asked`, its key in held_tokens). `after_epoch`: this read gave way.
-        Requests under half its length pass it; longer ones wait for it, so long reads do not take turns."""
-        entry = [plen, int(after_epoch is not None), asked, plen]
+        Requests of at most half its length pass it until those that came after it add up to its own length (to PASS_MIN when its
+        read gave way); then it is next. Longer ones wait for it, so long reads do not take turns."""
+        entry = [max(1, plen), int(after_epoch is not None), asked, plen, 0]    # the last: the tokens that passed it (_count_passed)
 
-        def shorter() -> bool:      # a much shorter request waits (slot_cv held)
-            return any(e is not entry and e[0] * 2 <= entry[0] for e in self.wait_lens)
+        def due(e) -> bool:         # enough has passed it, and no read that gave way goes before it (slot_cv held)
+            return e[4] >= self.PASS_MIN if e[1] else e[4] >= e[0] and not self._behind_read(e[0])
+
+        def shorter() -> bool:      # a much shorter request waits, or one that is next (slot_cv held)
+            return any(e is not entry and (e[0] * 2 <= entry[0] or due(e)) for e in self.wait_lens)
 
         def gave_way() -> bool:     # a read this request may not pass waits (slot_cv held)
             return not entry[1] and self._behind_read(entry[0])
@@ -346,9 +356,12 @@ class EngineSlots:
                 with self.slot_cv:
                     turn = after_epoch is None or self.ctl_epoch > after_epoch or not shorter()
                 if turn and self.ctl.acquire(timeout=0.5):
+                    if cancel.is_set():
+                        self.ctl.release()
+                        return False
                     # a much shorter waiting request goes first: a decoder asking again is not held behind long reads
                     with self.slot_cv:
-                        behind = shorter() or gave_way()
+                        behind = not due(entry) and (shorter() or gave_way())
                     if self.alive() and not getattr(self, "starting", False) and not behind:
                         acquired = True
                         break
@@ -365,13 +378,25 @@ class EngineSlots:
         finally:
             with self.slot_cv:
                 self.waiting = max(0, self.waiting - 1)
-                if entry in self.wait_lens:
-                    self.wait_lens.remove(entry)
+                at = next((i for i, e in enumerate(self.wait_lens) if e is entry), len(self.wait_lens))
+                del self.wait_lens[at:at + 1]
                 if acquired:
+                    if not entry[1]:                    # (one that goes on was counted when it began)
+                        self._count_passed(entry[0], self.wait_lens[:at])
                     self.admitting = getattr(self, "admitting", 0) + 1
                     self.ctl_epoch += 1
-                    self.slot_cv.notify_all()
+                # Withdrawing a cancelled read can also let a longer request proceed.
+                self.slot_cv.notify_all()
         return True
+
+    def _count_passed(self, tokens: int, before: list) -> None:
+        """A request of `tokens` takes the control lines and passes those of `before` that are twice as long (slot_cv held). It
+        counts for the one that would go first of them, so for none that waits for a read that gave way: counted for all, a few
+        short ones would make every long one next."""
+        passed = [e for e in before if tokens * 2 <= e[0] and (e[1] or not self._behind_read(e[0]))]
+        if passed:
+            least = min(e[0] for e in passed)
+            next(e for e in passed if e[0] < least * 2)[4] += max(tokens, self.WAIT_MIN)
 
     def _release_control(self):
         with self.slot_cv:
@@ -448,7 +473,7 @@ class EngineSlots:
             payload = f"PROMPT {ids.nbytes}{ids.header_words()}\n{ids.text}"
         else:
             cached = getattr(ids, "geni_str", None)
-            id_text = cached if isinstance(cached, str) else ",".join(str(int(t)) for t in ids)
+            id_text = cached if isinstance(cached, str) else write_ids(ids)
             payload = "PROMPTI" + (" img" if embeddings else "") + " " + id_text + "\n"
         line, born = self._prompt_exchange(payload, expected_gen=expected_gen)
         f = line.split()
@@ -492,10 +517,23 @@ class EngineSlots:
     def _meet(self, handle: int, born: int, adapter: str = "") -> tuple[list[int], set[int]]:
         """The tokens each slot covers and the slots whose latest turn this prompt keeps. The caller holds the
         control lines. The engine's counts of what each idle slot holds also correct ours."""
-        self._send(f"PMATCH {handle} adapter={adapter}" if adapter else f"PMATCH {handle}")
-        line = self._drain_control("PMATCH", born=born)
-        if line is None:
-            raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
+        with self.slot_cv:
+            if self.gen != born or getattr(self, "starting", False):
+                raise EngineDied("the engine restarted before matching this prompt")
+            owner = self._run
+        cmd = f"PMATCH {handle} adapter={adapter}" if adapter else f"PMATCH {handle}"
+        self._send(cmd, target=(owner.proc, owner.wlock))
+        line = self._drain_control("PMATCH", born=born, owner=owner)
+        with self.slot_cv:
+            if self._run is not owner or self.gen != born or getattr(self, "starting", False):
+                raise EngineDied("the engine restarted while matching this prompt")
+            if line is not None:
+                return self._apply_match(line)
+        # The child may still be exiting. Other slots and restart need the condition meanwhile.
+        raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code(run=owner)})")
+
+    def _apply_match(self, line: str) -> tuple[list[int], set[int]]:
+        """Apply the reply only while the matching run still owns the slots (slot_cv held)."""
         if line.startswith("ERR"):
             raise request_err(line[4:].strip())
         meet = [0] * self.batch

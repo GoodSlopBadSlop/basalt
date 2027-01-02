@@ -5,8 +5,10 @@
 //   3. what is refused, and the line it is refused with;
 //   4. damaged files: every truncation of the headers and random changes to them end in an error or a sound adapter.
 #include "basalt/adapter/adapter.hpp"
-
+#include "basalt/adapter/cuts.hpp"
 #include "basalt/artifact/dequant.hpp"
+#include "basalt/core/alloc_granule.hpp"
+#include "basalt/kernels/adapter.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -395,6 +397,18 @@ int main() {
         const std::vector<ad::Named> one_named = {{"", files(bdir.string())}};
         check(ad::cost(places, one_named, slab_c, err) && slab_c.dense == 2560 && slab_c.experts == 0 && slab_c.rank == R,
               "dense PEFT 16-bit: planner cost matches aligned slab and table");
+        {   // cost_for_cuts: the fixture's places are layer 1 (q, out) and the head; a cut [0,1) | [1,2) puts every
+            // slab on card 1 (head on the last card) and leaves card 0 with only its Factors table.
+            const uint64_t table = basalt::core::cuda_malloc_bytes((uint64_t) places.list.size() * sizeof(basalt::kernels::adapter::Factors));
+            std::vector<uint64_t> per_card;
+            check(ad::cost_for_cuts(places, one_named, {{0, 0, 1}, {1, 1, 2}}, per_card, err) && per_card.size() == 2 &&
+                      per_card[0] == table && per_card[1] == slab_c.dense,
+                  "cost_for_cuts: layer-1 slabs and head on the last card, table on both");
+            check(ad::cost_for_cuts(places, one_named, {{0, 0, 2}}, per_card, err) && per_card.size() == 1 && per_card[0] == slab_c.dense,
+                  "cost_for_cuts: one cut is cost()");
+            check(ad::cost_for_cuts(places, {}, {{0, 0, 1}, {1, 1, 2}}, per_card, err) && per_card.size() == 2 && per_card[0] == 0 && per_card[1] == 0,
+                  "cost_for_cuts: no adapters, no bytes");
+        }
         const std::vector<T> bf_f32_st = {
             {lm + "layers.1.attn.q.lora_A.weight", {R, H}, aq, F32}, {lm + "layers.1.attn.q.lora_B.weight", {Q, R}, bq, F32},
             {m + "layers.1.attn.out.lora_A.weight", {R, Z}, ao, F32}, {m + "layers.1.attn.out.lora_B.weight", {H, R}, bo, F32},
@@ -480,6 +494,10 @@ int main() {
         check(ad::read(joined({files(v, 0.5f, -1, -1, "add"), files(v, 1.0f, -1, -1, "project"), files(g)}), places, 1 << 20, add, err) && add.at.size() == 7, "vectors and a LoRA together");
         write(dir() / "hint.gguf", gguf({{"direction.2", {H}, d}}, {{"general.architecture", "controlvector"}, {"controlvector.mode_hint", "project"}}));
         check(ad::read(files((dir() / "hint.gguf").string()), places, 1 << 20, p, err) && p.at[0].rank == 1, "a vector that states its mode");
+        write(dir() / "toy.gguf", gguf({{"direction.2", {H}, d}}, {{"general.architecture", "controlvector"}, {"controlvector.model_hint", "toy"}}));
+        check(ad::read(files((dir() / "toy.gguf").string(), 1.0f, -1, -1, "add"), places, 1 << 20, p, err), "a vector that names this model");
+        write(dir() / "other.gguf", gguf({{"direction.2", {H}, d}}, {{"general.architecture", "controlvector"}, {"controlvector.model_hint", "other"}}));
+        refused("a vector that names another model", files((dir() / "other.gguf").string(), 1.0f, -1, -1, "add"), "made for another model (other)");
         write(dir() / "pad.gguf", gguf({{"direction.2", {H, 1, 1, 1}, d}}, {{"general.architecture", "controlvector"}}));
         ok = ad::read(files((dir() / "pad.gguf").string(), 0.5f, -1, -1, "add"), places, 1 << 20, add, err) && add.at.size() == 1 && add.at[0].bias.size() == H;
         for (size_t j = 0; ok && j < H; ++j) ok = add.at[0].bias[j] == (float) (0.5 * d[j]);
@@ -510,6 +528,31 @@ int main() {
         refused("directions that lean on each other", files((dir() / "skew.gguf").string(), 0.1f, -1, -1, "project"), "not at right angles");
         write(dir() / "cube.gguf", gguf({{"direction.2", {H, 2, 2}, random(4, H)}}, {{"general.architecture", "controlvector"}}));
         refused("a direction of three dims", files((dir() / "cube.gguf").string(), 0.1f, -1, -1, "project"), "3 dims, a direction has 1 or 2");
+
+        // coexisting narrow (H) and joint (4*H) residual places on the same layer
+        ad::Places joint_places = places;
+        const int kJointResidual = (int) joint_places.list.size();
+        joint_places.list.push_back({ad::Place::Kind::Residual, 2, 4 * H, 4 * H, 0, {}, {}});
+        Mat j0(4 * H, 0.0), j1(4 * H, 0.0);
+        j0[0] = 1.0;
+        j1[4 * H - 1] = 1.0;
+        Mat jboth = j0;
+        jboth.insert(jboth.end(), j1.begin(), j1.end());
+        const std::string jpath = (dir() / "joint.gguf").string();
+        write(jpath, gguf({{"direction.2", {4 * H, 2}, jboth}}, {{"general.architecture", "controlvector"}, {"controlvector.mode_hint", "project"}}));
+        ad::Adapter nar, jnt, both;
+        check(ad::read(files(v, 0.5f, -1, -1, "add"), joint_places, 1 << 20, nar, err) && nar.at.size() == 1 && nar.at[0].place == kResidual,
+              "coexisting residual places: narrow vector targets narrow place");
+        check(ad::read(files(jpath), joint_places, 1 << 20, jnt, err) && jnt.at.size() == 1 && jnt.at[0].place == kJointResidual && jnt.at[0].rank == 2,
+              "coexisting residual places: joint vector targets joint place");
+        check(ad::read(joined({files(v, 0.5f, -1, -1, "add"), files(jpath)}), joint_places, 1 << 20, both, err) && both.at.size() == 2 &&
+                  both.at[0].place == kResidual && both.at[1].place == kJointResidual,
+              "coexisting residual places: narrow and joint vectors coexist in one adapter");
+        const std::string badw = (dir() / "badw.gguf").string();
+        write(badw, gguf({{"direction.2", {2 * H}, Mat(2 * H, 1.0)}}, {{"general.architecture", "controlvector"}}));
+        check(!ad::read(files(badw, 1.0f, -1, -1, "add"), joint_places, 1 << 20, jnt, err) &&
+                  err.find("made for another model") != std::string::npos,
+              "coexisting residual places: mismatched width still refused");
     }
 
     // ---- 3. refusals

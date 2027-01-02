@@ -30,6 +30,36 @@ def page_routes(router, shared):
     class PageRoutes:
         """The Handler methods behind the console's own routes and the model lookups."""
 
+        def _sleep_request(self, path, req):
+            allowed = {"model", "gpu"} if path == "/wake" else {"model", "wait_s"}
+            if set(req) - allowed or ("wait_s" in req and len(req) != 1):
+                raise ValueError('send {}, {"model": NAME}, for /sleep {"wait_s": SECONDS}, '
+                                 'or for /wake {"gpu": PHYSICAL_INDEX}')
+            if "wait_s" in req:
+                seconds = req["wait_s"]
+                if type(seconds) not in (int, float) or not 0 <= seconds <= 3600:
+                    raise ValueError("wait_s must be a number of seconds from 0 to 3600")
+            gpu = req.get("gpu")
+            if "gpu" in req and (type(gpu) is not int or gpu < 0):
+                raise ValueError("gpu must be a nonnegative physical GPU index")
+            if "model" in req:                          # one model, as idle-sleep: its next request wakes it
+                router.await_model(req["model"])
+                target = router.service_for(req["model"])
+                if target is None:
+                    self._json(404, {"error": {"message": "model not found"}})
+                    return
+                result = router.sleep_model(target, wake=path == "/wake", **({"gpu": gpu} if gpu is not None else {}))
+            else:                                       # every loaded model, held until POST /wake
+                result = router.sleep_control(wake=path == "/wake", **({"gpu": gpu} if gpu is not None else {}),
+                                              **({"wait_s": req["wait_s"]} if "wait_s" in req else {}))
+            code = {"asleep": 200, "awake": 200, "busy": 409, "unsupported": 501}.get(result, 503)
+            body = {"status": str(result)}
+            if code == 200 and gpu is not None:
+                body["gpu"] = gpu
+            if getattr(result, "reason", None):                 # a refusal: its numbers, then why
+                body = {**result.fields, "status": str(result), "reason": result.reason}
+            self._json(code, body)
+
         def _health(self):
             if router.registering and not router.services:
                 return self._json(503, {"status": "starting", "service": "basalt", "api_key": bool(shared.api_key),
@@ -80,7 +110,20 @@ def page_routes(router, shared):
             self._json(200, s)
 
         def _v1_status(self):
-            status = router.shown().v1_status() if router.services else {"service": "basalt"}
+            svc = router.shown() if router.services else None
+            status = svc.v1_status() if svc is not None else {"service": "basalt"}
+            if svc in router.primary:
+                status["sleep_migratable"] = False
+            if svc in router.pools:
+                vram = status["vram"]
+                for replica in router.pools[svc]:
+                    if replica is svc:
+                        continue
+                    peer = replica.vram_state()
+                    if peer["pending"] is not None and vram["pending"] is None:
+                        vram["pending"] = peer["pending"]
+                    if peer["error"] and not vram["error"]:
+                        vram["error"] = f"GPU {replica.gpu_index}: {peer['error']}"
             startup = {"startup": router.registry.status()} if router.registry is not None else {}
             build = router.build()
             self._json(200, {**status, "engine": build["version"] if build else None, "models": router.models(), "swap": router.swap_status(), **startup,

@@ -1,6 +1,7 @@
 """The engine's control channel: VRAM, sleep and wake, traces, image and video encoding, and control lines."""
 from __future__ import annotations
 
+import itertools
 import queue
 import subprocess
 import threading
@@ -22,11 +23,13 @@ def _enc_path(path) -> str:
 
 
 class _GiveWay:
-    """An encode that may give way: the tokens that may still pass it (`room`), the video groups `done`, and
-    the control lines' epoch when it last gave them up."""
+    """An encode that may give way: the tokens it still has to encode (`weight`) and those that may still pass it
+    (`room`), the video groups `done`, and the control lines' epoch when it last gave them up."""
 
-    def __init__(self, room: int):
-        self.room, self.done, self.epoch = room, 0, None
+    def __init__(self, weight: int, run=None):
+        self.run = run
+        self.weight = self.room = weight
+        self.done, self.epoch = 0, None
 
 
 class WakeEvent(threading.Event):
@@ -262,6 +265,10 @@ class EngineControl:
     def can_sleep(self) -> bool:
         return suspend.available()
 
+    @property
+    def sleep_migratable(self) -> bool:
+        return bool(self.asleep and self.parked and len(self.parked) == 1 and suspend.available())
+
     def sleep(self, ram_check=None, timeout: float = 120.0) -> dict:
         """SLEEP: the engine gives its expert cache's VRAM back (its experts stay in RAM), then the driver moves the
         rest of its GPU state to host memory and releases the VRAM. `ram_check()`, asked once the cache is down, says
@@ -281,22 +288,49 @@ class EngineControl:
             self.asleep = True
             return out
 
-    def wake(self, timeout: float = 120.0, vram_check=None) -> dict:
+    def wake(self, timeout: float = 120.0, vram_check=None, *, gpu: int | None = None) -> dict:
         """The driver puts the GPU state back, then WAKE refills the expert cache from RAM. `vram_check(parked)`,
         asked first, says why the VRAM the state needs is not free (None: it is); WakeBlocked then, the engine untouched
         and still asleep. EngineDied when the GPU state or the caches cannot come back: the engine is ended here, its
         death note the failed wake, so the caller's load starts it again at once."""
         with self.sleep_lock:
-            why = vram_check(self.parked) if vram_check is not None else None
+            parked = self.parked
+            pairs = None
+            if gpu is not None:
+                if not parked or len(parked) != 1:
+                    raise WakeBlocked("GPU migration requires a checkpoint measured on exactly one GPU")
+                source, = parked
+                if gpu != source:
+                    uuids = [vram.gpu_uuid(i) for i in range(vram.gpu_count())]
+                    if not (0 <= gpu < len(uuids) and 0 <= source < len(uuids)
+                            and all(uuids) and len(uuids) == len(set(uuids))):
+                        raise WakeBlocked("cannot resolve the physical GPU UUID map")
+                    # The driver needs a permutation of all devices, including masked devices.
+                    destinations = uuids.copy()
+                    destinations[source], destinations[gpu] = uuids[gpu], uuids[source]
+                    pairs = list(zip(uuids, destinations))
+                    parked = {gpu: parked[source]}
+            why = vram_check(parked) if vram_check is not None else None
             if why is not None:
                 raise WakeBlocked(why)
             t = time.time()
-            why = suspend.resume(self.proc.pid)
+            why = suspend.resume(self.proc.pid, pairs) if pairs else suspend.resume(self.proc.pid)
             self.restore_s = time.time() - t
+            if why is not None and pairs and suspend.checkpointed(self.proc.pid):
+                raise WakeBlocked(why)
             if why is None:
                 self.asleep = False
                 try:
-                    return self._vram_command("WAKE", timeout)
+                    result = self._vram_command("WAKE", timeout)
+                    if pairs:
+                        actual = vram.process_by_gpu(self.proc.pid)
+                        if actual is None or set(actual) != {gpu}:
+                            raise ValueError(f"GPU wake placement was not confirmed on GPU {gpu}")
+                        engine_bin, args, cwd, log, env = self.spawn
+                        self.spawn = (engine_bin, args, cwd, log,
+                                      {**(env or os.environ), "CUDA_VISIBLE_DEVICES": destinations[source]})
+                        self.parked = parked
+                    return result
                 except ValueError as e:                 # its caches could not come back: start it again
                     why = str(e)
             self.asleep = False
@@ -426,53 +460,79 @@ class EngineControl:
             return out
 
     ENC_TIMEOUT_S = 300.0
+    ENC_PIXELS = 32 << 20   # the most in one command of several pictures: three A4 pages at 300 dpi
+    ENC_IMAGES = 64         # and of small ones
     # What an encode weighs in the line for the control lines, in tokens to read: requests under half of it pass.
-    IMAGE_WEIGHT = 2048     # each picture still to encode
+    IMAGE_WEIGHT = 2048     # a picture of unknown size
     VIDEO_WEIGHT = 32768
 
-    def encode_images(self, jobs: list, timeout: float | None = None, *, register: bool = False) -> list[str]:
+    def encode_images(self, jobs: list, timeout: float | None = None, *, register: bool = False, pixels: list | None = None,
+                      enough=None) -> list[str]:
         """ENC: the engine's in-process image encoder reads each (image file, output file) of `jobs` and answers one
         `OK <n> <nx> <ny> <ms>` line per image. With batch slots the control lines are taken here, and given up between
-        images for much shorter requests that wait; without them the caller holds the service FIFO.
-        ValueError carries the engine's refusal."""
+        images for much shorter requests that wait; without them the caller holds the service FIFO. With the images'
+        `pixels` a command takes ENC_PIXELS of them and ENC_IMAGES images, and has the time limit for itself. `enough(lines)` is asked before
+        each command, with the lines so far: when it is true, no more are encoded. ValueError carries the engine's refusal."""
         got: list[str] = []
-        way = _GiveWay(len(jobs) * self.IMAGE_WEIGHT)
-        while len(got) < len(jobs):
-            left = jobs[len(got):]
-            fields = " ".join(f"{_enc_path(img)} {_enc_path(out)}" for img, out in left)
-            word = "ENCM" if register else "ENC"
-            got += self._encode(f"{word} {fields}", len(left), "image", timeout, len(left) * self.IMAGE_WEIGHT, way)
+        rate, most = (int((self.info or {}).get(k) or 0) for k in ("image_tokens_mp", "image_tokens_most"))
+        weights = [min(most, max(1, n * rate >> 20)) if n and rate else self.IMAGE_WEIGHT for n in pixels or [0] * len(jobs)]
+        way = _GiveWay(sum(weights), self._run)
+
+        def command(new: list[str]) -> tuple[str, int] | None:
+            """The next command and how many images it has, after the lines of those before it."""
+            at = len(got) + len(new)
+            if at == len(jobs) or enough is not None and enough(got + new):
+                return None
+            way.weight = sum(weights[at:])
+            part = jobs[at:]
+            if pixels:
+                fit = sum(n <= self.ENC_PIXELS for n in itertools.accumulate(pixels[at:at + self.ENC_IMAGES]))
+                part = part[:max(1, fit)]
+            fields = " ".join(f"{_enc_path(img)} {_enc_path(out)}" for img, out in part)
+            return f"{'ENCM' if register else 'ENC'} {fields}", len(part)
+        while first := command([]):
+            got += self._encode(*first, "image", timeout, way.weight, way, command)
         return got
 
     def encode_video(self, video, out, words: str = "", timeout: float | None = None) -> str:
         """ENCV: the engine's in-process encoder reads the video file and writes one record per group to `out`; its
         `OK <groups> <nx> <ny> <ms> <time,...>` line. As encode_images otherwise."""
         command = f"ENCV {_enc_path(video)} {_enc_path(out)} {words}".rstrip()
-        way = _GiveWay(self.VIDEO_WEIGHT)
+        way = _GiveWay(self.VIDEO_WEIGHT, self._run)
         while not (got := self._encode(command + (f" from={way.done}" if way.done else ""), 1, "video", timeout,
                                        self.VIDEO_WEIGHT, way)):
             pass
         return got[0]
 
-    def _retire(self, why: str) -> None:
+    def _retire(self, why: str, *, run=None) -> None:
         """End the engine after an encode timeout: a late reply leaves the command stream unsafe to
         reuse, so the next request restarts a fresh one; the child is stopped now, not left holding
         the VRAM the restart needs."""
-        self.ended = True
-        proc = self.proc
-        if proc is not None and proc.poll() is None and not self.silent_note:   # a live child: retirement is the cause
-            self.silent_note = why + "; the engine was retired"
+        run = self._run if run is None else run
+        run.ended = True
+        proc = run.proc
+        if proc is not None and proc.poll() is None and not run.silent_note:   # a live child: retirement is the cause
+            run.silent_note = why + "; the engine was retired"
             try:
                 proc.kill()
                 proc.wait(timeout=20)                   # restart()/close() handles one still exiting
             except (OSError, subprocess.TimeoutExpired):
                 pass
 
-    def _encode(self, command: str, replies: int, what: str, timeout: float | None, weight: int = 1, way=None) -> list[str]:
-        """One command and its replies: fewer than `replies` when it gave way (`way`) to a request that waits."""
-        if not self.alive():
+    def _encode(self, command: str, replies: int, what: str, timeout: float | None, weight: int = 1, way=None,
+                more=None) -> list[str]:
+        """One command and its replies, and those of the next ones that `more(replies so far)` gives, without the control
+        lines changing hands in between: fewer when it gave way (`way`) to a request that waits."""
+        run = way.run if way is not None and way.run is not None else self._run
+        if run is not self._run or not self.alive():
             raise EngineDied("the engine is not running")
         timeout = self.ENC_TIMEOUT_S if timeout is None else timeout
+
+        def send(text):
+            if run is not self._run:
+                raise EngineDied("the engine restarted during the encode")
+            self._send(text, target=(run.proc, run.wlock))
+
         have_ctl = False
         gives = way is not None and self.batch > 1 and (self.info or {}).get("encode_yields") == 1
         if not gives:
@@ -485,22 +545,26 @@ class EngineControl:
             except StopIteration:
                 have_ctl = True
         try:
-            self._send(command)
+            send(command)
             deadline = time.monotonic() + timeout
             got: list[str] = []
             may = have_ctl and gives
             passing = 0                                 # the waiting request the encode was asked to give way to
             while len(got) < replies:
                 if may and not passing and (passing := self._shorter_waiting(weight, way.room)):
-                    self._send("EYIELD")
+                    send("EYIELD")
                 look = may and not passing              # for a request that waits, ten times a second
                 try:
-                    line = self.lines.get(timeout=0.1 if look else max(0.1, deadline - time.monotonic()))
+                    line = run.lines.get(timeout=0.1 if look else max(0.1, deadline - time.monotonic()))
                 except queue.Empty:
+                    if run is not self._run:
+                        raise EngineDied("the engine restarted during the encode") from None
                     if look and time.monotonic() < deadline:
                         continue
-                    self._retire(f"the {what} command timed out")
+                    self._retire(f"the {what} command timed out", run=run)
                     raise EngineDied(f"the engine did not answer the {what} command") from None
+                if run is not self._run:
+                    raise EngineDied("the engine restarted during the encode")
                 if line is _WAKE:
                     continue
                 if line is None:
@@ -510,12 +574,19 @@ class EngineControl:
                     raise ValueError(f"the {what} could not be read: " + (line[8:].strip() or "the engine refused it"))
                 if line.startswith("ENC OK "):
                     got.append(line[4:])
+                    if len(got) < replies or more is None:
+                        continue
+                    if passing:                         # the command ended first: what is left waits in the line
+                        way.room -= max(passing, self.PASS_MIN)
+                    elif following := more(got):
+                        send(following[0])
+                        replies, deadline, weight = replies + following[1], time.monotonic() + timeout, way.weight
                 elif line.startswith("ENC YIELDED "):
                     way.done = int(line.split()[2])
                     way.room -= max(passing, self.PASS_MIN)     # as a prompt read counts those that pass it
                     break
                 elif time.monotonic() > deadline:
-                    self._retire(f"the {what} command timed out")
+                    self._retire(f"the {what} command timed out", run=run)
                     raise EngineDied(f"the engine did not answer the {what} command")
             return got
         finally:
@@ -670,12 +741,15 @@ class EngineControl:
         """
         self.batch_progress = time.monotonic()
 
-    def _drain_control(self, until: str | tuple[str, ...], born: int | None = None, *, state=None):
+    def _drain_control(self, until: str | tuple[str, ...], born: int | None = None, *, state=None, owner=None):
         """Drain through the reply, retiring the child if the control stream goes quiet before its terminator."""
-        proc, lines = self.proc, self.lines
+        run = self._run if owner is None else owner
+        proc, lines = run.proc, run.lines
         silence = float(self.silence_s or 0)
         heard = time.monotonic()
         while True:
+            if owner is not None and (self._run is not owner or getattr(self, "starting", False)):
+                return None
             if born is not None and (self.gen != born or not self.alive()):
                 return None
             try:

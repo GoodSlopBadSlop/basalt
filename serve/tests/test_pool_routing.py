@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from serve.adapted import AdaptedService
 from serve.engine.errors import EngineDied, GpuBusy
@@ -70,9 +70,10 @@ class PoolRouting(Base):
         self.assertEqual(rows[0], {"model": "A", "status": "error", "error": "late"})
         self.assertEqual(rows[1]["status"], "ok")
 
-    def test_external_wake_keeps_idle_replica_unloaded(self):
-        idle, held = self.router.pools[self.svcs["A"]]
-        self.router.current = idle
+    def _pool_with_one_idle_replica(self, idle_index=0):
+        replicas = self.router.pools[self.svcs["A"]]
+        idle, held = replicas[idle_index], replicas[1 - idle_index]
+        self.router.current = self.svcs["A"]
         for replica in (idle, held):
             replica.engine.restart()
             replica.engine.can_sleep = lambda: True
@@ -82,6 +83,52 @@ class PoolRouting(Base):
         held.engine.sleep = lambda **_: setattr(held.engine, "asleep", True)
         held.engine.discard = held.engine.unload
         held.engine.wake = Mock(side_effect=lambda **_: setattr(held.engine, "asleep", False))
+        return idle, held
+
+    def test_pool_status_does_not_offer_single_engine_migration(self):
+        for shown in (*self.router.pools[self.svcs["A"]], self.svcs["B"]):
+            with self.subTest(shown=shown):
+                self.router.current = shown
+                shown.engine.parked = {0: 256}
+                shown.engine.asleep = True
+                with patch("serve.engine.process_control.suspend.available", return_value=True):
+                    self.assertTrue(shown.engine.sleep_migratable)
+                    self.assertEqual(self.get("/v1/status")[1]["sleep_migratable"], shown is self.svcs["B"])
+                    shown.engine.asleep = False
+                    self.assertFalse(self.get("/v1/status")[1]["sleep_migratable"])
+
+    def _check_wake_cannot_migrate_pool(self, idle_index):
+        idle, held = self._pool_with_one_idle_replica(idle_index)
+        for target in ({}, {"model": "A"}):
+            with self.subTest(target=target):
+                self.assertEqual(self.post("/sleep", target)[0], 200)
+                self.assertEqual(self.post("/pause", {})[0], 200)
+                before = (list(self.router.slept), dict(self.router.active), idle.external_sleep, held.external_sleep)
+                held.engine.wake.reset_mock()
+                self.assertEqual(self.post("/wake", {**target, "gpu": idle.gpu_index})[0], 400)
+                held.engine.wake.assert_not_called()
+                self.assertTrue(held.engine.asleep)
+                self.assertEqual((idle.gpu_indices, held.gpu_indices), ([idle.gpu_index], [held.gpu_index]))
+                self.assertEqual(before, (self.router.slept, self.router.active, idle.external_sleep, held.external_sleep))
+                self.assertTrue(self.router.paused)
+                self.assertFalse(self.router._sleep_control)
+                self.assertIsNone(self.router._unloading)
+                self.assertEqual(self.post("/v1/chat/completions", {"model": "A", "messages": []})[0], 503)
+                self.assertEqual(self.post("/wake", target)[0], 200)
+                held.engine.wake.assert_called_once()
+                idle.engine.restart.assert_not_called()
+                # Named wake keeps global admission paused; ordinary global wake resumes it.
+                self.assertEqual(self.post("/wake", {})[0], 200)
+                self.assertFalse(self.router.paused)
+
+    def test_wake_cannot_migrate_the_last_loaded_pool_replica(self):
+        self._check_wake_cannot_migrate_pool(0)
+
+    def test_wake_cannot_migrate_the_primary_after_idle_unload(self):
+        self._check_wake_cannot_migrate_pool(1)
+
+    def test_external_wake_keeps_idle_replica_unloaded(self):
+        idle, held = self._pool_with_one_idle_replica()
 
         status, raw = self.post("/sleep", {})
         self.assertEqual((status, json.loads(raw)), (200, {"status": "asleep"}))
@@ -414,6 +461,52 @@ class PoolRouting(Base):
         self.wait_until(lambda: not self.router.busy[self.svcs["A"]])    # the reply is out before the request leaves
         self.assertEqual(self.post("/v1/unload", {"model": "A"})[0], 200)
         self.assertFalse(any(self.engines[name].alive() for name in ("A", "A replica")))
+
+
+class CoResidentPoolIdleUnload(Base):
+    NAMES = ("A", "B", "C")
+
+    def make_router(self):
+        primary = self.svcs["A"]
+        second = SwapEngine(primary.tok, "A replica", self.events, reply="Think.</think>GPU three.")
+        self.engines["A replica"] = second
+        replica = Service(second, primary.tok, primary.template, model_name="A")
+        primary.gpu_index, primary.gpu_indices = 0, [0]
+        replica.gpu_index, replica.gpu_indices = 3, [3]
+        self.svcs["B"].gpu_index, self.svcs["B"].gpu_indices = 1, [1]
+        self.svcs["C"].gpu_index, self.svcs["C"].gpu_indices = 2, [2]
+        replica.share_model_state(primary)
+        return Router(list(self.svcs.values()), max_loaded=2, pools={primary: [primary, replica]})
+
+    def test_idle_tick_clears_a_pool_whose_last_replica_already_exited(self):
+        self.assertEqual(self.chat("B")[0], 200)
+        self.assertEqual(self.chat("A")[0], 200)
+        self.wait_until(lambda: self.router.running == 0)
+        first, last = self.router.pools[self.svcs["A"]]
+        first.last_request_at = time.time() - 120
+        self.assertEqual(self.router.unload(first, idle_for=60), "unloaded")
+        last.engine.up = False  # the last process exited before its idle check
+        self.assertEqual(self.router.unload(last, idle_for=60), "not loaded")
+        self.assertEqual([s.model for s in self.router.loaded_models()], ["B"])
+        self.assertEqual(self.chat("C")[0], 200)
+        self.assertNotIn(("end", "B"), self.events)
+
+    def test_idle_unloading_all_replicas_drops_pool_from_active_set(self):
+        self.assertEqual(self.chat("B")[0], 200)
+        self.assertEqual(self.chat("A")[0], 200)
+        self.wait_until(lambda: self.router.running == 0)
+        primary, second = self.router.pools[self.svcs["A"]]
+        primary.last_request_at = time.time() - 120
+        self.assertEqual(self.router.unload(primary, idle_for=60), "unloaded")
+        self.assertEqual([s.model for s in self.router.loaded_models()], ["B", "A"])
+
+        second.last_request_at = time.time() - 120
+        self.assertEqual(self.router.unload(second, idle_for=60), "unloaded")
+        self.assertEqual([s.model for s in self.router.loaded_models()], ["B"])
+
+        self.assertEqual(self.chat("C")[0], 200)
+        self.assertNotIn(("end", "B"), self.events)
+        self.assertEqual([s.model for s in self.router.loaded_models()], ["B", "C"])
 
 
 if __name__ == "__main__":

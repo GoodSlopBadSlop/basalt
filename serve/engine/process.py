@@ -432,6 +432,7 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
         0xC00000FD: "STATUS_STACK_OVERFLOW",
         0xC0000135: "STATUS_DLL_NOT_FOUND",
         0xC000013A: "STATUS_CONTROL_C_EXIT",
+        0xC0000142: "STATUS_DLL_INIT_FAILED",
         0xC0000374: "STATUS_HEAP_CORRUPTION",
         0xC0000409: "STATUS_STACK_BUFFER_OVERRUN",
         0xE06D7363: "C++ exception",
@@ -516,8 +517,8 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
         proc = run.proc
         return proc is not None and not run.ended and proc.poll() is None
 
-    def exit_code(self):
-        proc = self.proc
+    def exit_code(self, *, run=None):
+        proc = self.proc if run is None else run.proc
         if proc is None:
             return None
         try:

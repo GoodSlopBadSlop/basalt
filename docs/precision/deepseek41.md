@@ -118,6 +118,10 @@ read's end (20 × 127 + 128) therefore stops at layer 20's compressor. `--no-pro
 
 ## Verify windows
 
+DSpark's routed experts affect the proposals. The loader copies the selected MXFP4 or IQ2_XXS rows as stored. IQ2_XXS
+uses the native grouped kernels with Q8_1 activations. Changing the drafter can change acceptance and the space left for
+target experts. The target still verifies each proposal with its own weights. Hold tier placement fixed when comparing logits.
+
 `--spec` runs up to 8 rows at once (the default; 6 with `--suffix-draft 0`). With placement fixed (`--diag-tier-frozen --diag-tier-ram 304`), every row's logits equal plain decode's, bit for bit, in windows of 2, 3, 5 and 8 rows, for the drafter too. Sampled text at
 temperature 1 matches plain decode. With tiers moving, rows round as under any placement: forced through the plain text, 15 to 25 prose
 picks and 1 to 6 code picks differ over 800 tokens.
@@ -344,6 +348,15 @@ at 475 W, 100 chunks against the BF16 base (2.7314 PPL there), `--seed 1`, two r
 the error for little more. Prefill does not move: the batched prompt path takes no flag. The gain grows with the window's width,
 since a window of five rows asks the CPU for five rows of every expert it computes. The 20-chunk quick check overstates the low
 boosts by about half (its text is easier: base PPL 2.2717 there against 2.7314 over all 100).
+
+When off-GPU experts spill to disk (`homes_.file > 0`), `--route-tail-skip` automatically shifts its per-token linear and L2
+drop budget toward weak disk misses while tightening the RAM tail cap progressively with the disk fraction. On pinned `UD-IQ1_M`
+at 80.6% off-GPU disk spill (`--diag-tier-frozen --diag-tier-vram 12 --diag-tier-ram 72`, 511 teacher-forced `--serve score_top=256`
+rows against flag-off), mean KLD drops by 37–65% at the same `R` (`skip 5`: `0.0348 -> 0.0202`, `p99 0.695 -> 0.392`,
+`max 2.77 -> 0.86`, `top-1 97.1% -> 98.2%`; `skip 4`: `0.0539 -> 0.0342`, `p99 0.872 -> 0.565`, `top-1 96.1% -> 97.7%`;
+`skip 3`: `0.0965 -> 0.0337`, `p99 1.507 -> 0.595`, `max 3.95 -> 1.48`, `top-5 99.8%`). On interleaved cold-SSD ABBA (`--evict`),
+`skip 3` beats rank-only `skip 4` (`conv +11.4%`, `prose +7.3%`, `-52%` disk reads at `-37.5%` KLD) and beats rank-only `skip 5`
+on every quality metric while running `+26.3%` (`conv`) / `+28.7%` (`prose`) faster.
 
 Reproduce (the base is [basalt-kld-bases](https://huggingface.co/datasets/jesdga/basalt-kld-bases)):
 

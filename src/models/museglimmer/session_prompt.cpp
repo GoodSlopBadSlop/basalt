@@ -67,12 +67,12 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     }
     // the next chunk may start on the first card while this one runs on the second: always where this one leaves no taps,
     // else where the second card has room to hold them
-    const bool pipeline = !r.beside && !r.between && split_ahead(m_.pack(), m_.cut(), false);
+    const bool pipeline = adapter_ < 0 && !r.beside && !r.between && split_ahead(m_.pack(), m_.cut(), false);
     const bool taps_wait = pipeline && split_ahead(m_.pack(), m_.cut(), true);
     bool staged = false;
     const int64_t end = r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0);   // the read's stop
     int windows = 0;
-    const int grid = prompt_grid(m_.pack(), m_.cut(), m_.flags().prompt_cache_every);
+    const int grid = active_prompt_grid();
     if (r.n_images > 0) {
         m_.encoder().release();   // the prompt path's buffers back, should a request read rows without images_done
         m_.pair_encoder().release();
@@ -112,6 +112,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
             for (const PromptPath::PictureRows& p : pics) std::fill_n(hist_.end() - n + p.at, p.n, g_.image_token);
             head_rows_ = 0;     // no logits for these rows
+            batch_logits_ = nullptr;
         } else if (r.beside) {   // the side scratch, launched direct (a graph holds the scratch it was captured on)
             if (!sh_->side) return {model::Status::Error, "museglimmer: a chunk beside the windows of a start without them"};
             x_ = sh_->side.get();
@@ -564,6 +565,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         cells_valid_ = pos + t0;
     }
     head_rows_ = 0;   // no logits for these rows
+    batch_logits_ = nullptr;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the picture failed"};
     stale_ = false;
     return {};

@@ -120,6 +120,12 @@ KvSegs Session::kv_segs(int l) const {
         s.c[0] = caches_[(size_t) l];
         return s;
     }
+    if (batch_dev_segs()) {
+        const auto* base_d = static_cast<const uint8_t*>(sh_->batch_dev);
+        s.dev_at = reinterpret_cast<const bk::WindowSegs*>(base_d);
+        s.dev_c = reinterpret_cast<const SegKv*>(base_d + sh_->batch_dev_kv_off) + (size_t) l * (size_t) sh_->batch_dev_slots;
+        return s;
+    }
     s.at = view_->w.device_segs();
     for (int i = 0; i < view_->n; ++i) s.c[i] = static_cast<const Session*>(view_->ss[i])->caches_[(size_t) l];
     return s;
@@ -128,7 +134,12 @@ KvSegs Session::kv_segs(int l) const {
 // The attention of `rows` rows in groups of up to kRows (its split scratch holds kRows rows), each group's segments
 // those of its rows: a row's arithmetic does not depend on the rows beside it.
 void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
-    for (int r0 = 0; r0 < rows; r0 += kRows) {
+    const bool dev_batch = a.kv.dev_c != nullptr;
+    const AttnGroupDev* grp_base = dev_batch
+        ? reinterpret_cast<const AttnGroupDev*>(static_cast<const uint8_t*>(sh_->batch_dev) + sh_->batch_dev_grp_off) +
+              (a.sh.window > 0 ? 0 : (kBatchRows / kRows))
+        : nullptr;
+    for (int r0 = 0, ci = 0; r0 < rows; r0 += kRows, ++ci) {
         const int n = std::min(kRows, rows - r0);
         Attn g = a;
         g.q = a.q + (size_t) r0 * qd;
@@ -137,7 +148,11 @@ void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
         g.act = static_cast<uint16_t*>(a.act) + (size_t) r0 * qd;
         if (a.stq_suh) g.stq_r0 = a.stq_r0 + r0;
         if (a.tree) g.tree = a.tree + (size_t) r0 * kTreeSlots;
-        if (a.kv.at.n > 0) {   // the segments that hold rows r0 .. r0 + n - 1, their first rows from r0
+        if (dev_batch) {
+            g.dev_grp = grp_base + ci;
+            g.dev_rg = a.sh.window > 0 ? sh_->batch_rg_win : sh_->batch_rg_glob;
+            g.dev_ngrp = std::min(n, a.sh.window > 0 ? sh_->batch_ngrp_win : sh_->batch_ngrp_glob);
+        } else if (a.kv.at.n > 0) {   // the segments that hold rows r0 .. r0 + n - 1, their first rows from r0
             g.kv.at.n = 0;
             for (int k = 0; k < a.kv.at.n; ++k) {
                 const int b = std::max(a.kv.at.row0[k], r0), e = std::min(a.kv.at.row0[k + 1], r0 + n);
@@ -180,12 +195,12 @@ void Session::mx8_mlp(const Shared& x, const LayerWeights& w, int rows, cudaStre
     bk::native_mxfp8_mmvq(w.down.w, x.mx_q, x.mlp, F, E, rows, st);
 }
 
-void Session::adapt(const Shared& x, int l, std::initializer_list<std::pair<At, float*>> to, int64_t ld, const void* act, int rows,
-                    cudaStream_t st) {
+void Session::adapt(const Shared& x, int device, int l, std::initializer_list<std::pair<At, float*>> to, int64_t ld, const void* act,
+                    int rows, cudaStream_t st) {
     if (!adapted_) return;
     std::vector<adapter::Step> steps;
     for (const auto& [at, y] : to) steps.push_back({place_of(l, at), y, ld});
-    adapter::window(*m_.adapters(), m_.device(), steps, act, adapter::Num::BF16, adapter::Num::F32, rows, x.io + 2 * x.R, x.ad_z, st);
+    adapter::window(*m_.adapters(), device, steps, act, adapter::Num::BF16, adapter::Num::F32, rows, x.io + 2 * x.R, x.ad_z, st);
 }
 
 // The layers and the head over `rows` rows (tokens and positions staged): every row's final normed state into x.xn, the
@@ -206,7 +221,7 @@ void Session::body(int rows, int head, float* logits, bool tree, int64_t dma_pre
         embed_tokens(m_, tok, rows, x.x, stream_);
     }
     wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
-    layers(x, 0, g_.n_layers, rows, stream_, tree, dma_prefix);
+    layers(x, m_.device(), 0, g_.n_layers, rows, stream_, tree, dma_prefix);
     if (head <= 0) return;
     wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
     const Mat& hm = m_.head();
@@ -284,7 +299,7 @@ void stage_global_kv(Shared& x, const MuseGlimmerModel& m, const LayerShape& s, 
 // layer's
 constexpr int64_t kWarmKeys = 8192;
 
-void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree, int64_t dma_prefix, SplitGraph* share,
+void Session::layers(Shared& x, int device, int l0, int l1, int rows, cudaStream_t st, bool tree, int64_t dma_prefix, SplitGraph* share,
                      const int32_t* pos_override, float* dacc, float* const* tap_out, bool do_taps) {
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
@@ -314,7 +329,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         const LayerShape& s = w.sh;
         if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
         else product(x, w.qgkv, x.qg, QG, rows, x.act, st);
-        adapt(x, l, {{At::Q, x.qg}, {At::Gate, x.qg + qd}, {At::K, x.qg + 2 * qd}, {At::V, x.qg + 2 * qd + kd}}, QG, x.act, rows, st);
+        adapt(x, device, l, {{At::Q, x.qg}, {At::Gate, x.qg + qd}, {At::K, x.qg + 2 * qd}, {At::V, x.qg + 2 * qd + kd}}, QG, x.act, rows, st);
         Prep p;
         p.q = x.qg, p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
         p.pos = pos;
@@ -374,7 +389,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         if (o_fused) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
         else if (w.stq_o.blob) stq_dense_gemm(dense_of(w.stq_o), x.act, true, x.tmp, E, rows, x.stq, st);
         else product(x, w.o, x.tmp, E, rows, x.act, st);
-        adapt(x, l, {{At::O, x.tmp}}, E, x.act, rows, st);
+        adapt(x, device, l, {{At::O, x.tmp}}, E, x.act, rows, st);
         // the post-attention norm and residual, then the MLP's input
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
         // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down)
@@ -385,7 +400,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             float* up = x.gu + (size_t) x.R * g_.n_ff;
             stq_dense_gemm(dense_of(w.stq_gate), x.act, true, x.gu, g_.n_ff, rows, x.stq, st);
             stq_dense_gemm(dense_of(w.stq_up), x.act, true, up, g_.n_ff, rows, x.stq, st);
-            adapt(x, l, {{At::MlpGate, x.gu}, {At::MlpUp, up}}, g_.n_ff, x.act, rows, st);
+            adapt(x, device, l, {{At::MlpGate, x.gu}, {At::MlpUp, up}}, g_.n_ff, x.act, rows, st);
             bk::swiglu_bf16(x.gu, up, x.act_h, rows, g_.n_ff, g_.n_ff, st);
             stq_dense_gemm(dense_of(w.stq_down), x.act_h, true, x.mlp, E, rows, x.stq, st);
         } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
@@ -399,7 +414,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             float* up = x.gu + (size_t) x.R * g_.n_ff;
             product(x, w.gate, x.gu, g_.n_ff, rows, x.act, st);
             product(x, w.up, up, g_.n_ff, rows, x.act, st);
-            adapt(x, l, {{At::MlpGate, x.gu}, {At::MlpUp, up}}, g_.n_ff, x.act, rows, st);
+            adapt(x, device, l, {{At::MlpGate, x.gu}, {At::MlpUp, up}}, g_.n_ff, x.act, rows, st);
             bk::swiglu_bf16(x.gu, up, x.act_h, rows, g_.n_ff, g_.n_ff, st);
             product(x, w.down, x.mlp, E, rows, x.act_h, st);
         } else {
@@ -415,7 +430,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             if (w.stq_down.blob) stq_dense_gemm(dense_of(w.stq_down), x.act_h, true, x.mlp, E, rows, x.stq, st);
             else product(x, w.down, x.mlp, E, rows, x.act_h, st);
         }
-        adapt(x, l, {{At::Down, x.mlp}}, E, x.act_h, rows, st);
+        adapt(x, device, l, {{At::Down, x.mlp}}, E, x.act_h, rows, st);
         FfnEnd fe;
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
         if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
@@ -426,7 +441,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         ffn_end(fe, rows, E, st);
         if (touched(l, At::Stream)) {   // the residual itself moves, so what ffn_end made of it is made again
             const adapter::Step on{place_of(l, At::Stream), x.x, E};
-            adapter::window(*m_.adapters(), m_.device(), {&on, 1}, x.x, adapter::Num::F32, adapter::Num::F32, rows, x.io + 2 * x.R, x.ad_z, st);
+            adapter::window(*m_.adapters(), device, {&on, 1}, x.x, adapter::Num::F32, adapter::Num::F32, rows, x.io + 2 * x.R, x.ad_z, st);
             if (fe.xn) bk::rms_norm_rows(x.x, fe.next_w, x.xn, rows, E, g_.rms_eps, st);
             else wg::norm_pack(x.x, fe.next_w, g_.rms_eps, E, rows, x.act, nullptr, st);
         }
@@ -468,7 +483,12 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
     }
     sampling_ = sp;
     sp.row_offsets = offsets;
-    bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
+    const float* lg = active_logits();
+    if (!lg) {
+        err = "no active logits";
+        return nullptr;
+    }
+    bk::sample_tokens(lg, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
     if (const cudaError_t ce = cudaMemcpyAsync(pick_h_, pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, st);
         ce != cudaSuccess) {
         err = std::string("pick copy: ") + cudaGetErrorString(ce);

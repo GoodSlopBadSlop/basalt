@@ -11,11 +11,13 @@ from serve.api.grammar import tool_grammar_enabled
 from serve.engine.errors import EngineStarting, ModelBusy
 from serve.frontend import (EFFORT_TIERS, VIDEO_SAMPLING, ToolsWithDeferred, effort_kwargs, forced_call, images_of,
                             mark_think_literals, media_of, unmark_think_literals)
-from serve.prompt import CTX_SLACK, PromptText, log_shortening, overflow_error, replace_surrogates, room_error
+from serve.prompt import (CTX_SLACK, ContextOverflow, PromptText, log_shortening, overflow_error, pictures_error,
+                          replace_surrogates, room_error)
 from serve.prompt_prefix_cache import PromptPrefixCache
 from serve.engine.image_source import POLICY, USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused
 from serve.engine.media_file import image_memo
 from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_REQUEST_BYTES, _unlink_quietly
+from serve.engine.vision_debug import image_size
 from serve.service_core import EFFORT_TEXT, LIVE_EVERY_S, LIVE_MIN_S, READ_PRINT_EVERY, _refuse_images, slot_tag
 
 
@@ -56,7 +58,10 @@ class ServicePrompt:
     def chat_tools(self, choice, tools, raw_tools=None):
         """Resolve tool choice once for prompt rendering, reply parsing and the forced opening."""
         def opening(name):
-            if name and not (self.grammar_engine and tool_grammar_enabled(self.grammar, raw_tools, tools)):
+            guarded = self.grammar_engine and tool_grammar_enabled(self.grammar, raw_tools, tools)
+            if name is None and guarded:
+                return self.dialect.required_opening(tools, lambda text: self.tok.encode(text, parse_special=False))
+            if name and not guarded:
                 return self.dialect.unguarded_opening(name, tools)
             return self.dialect.forced_opening(name)
 
@@ -267,9 +272,7 @@ class ServicePrompt:
 
     def _check_videos(self, items) -> None:
         """Check video support, sources and per-part options before reading any media."""
-        if self.vision is None:
-            _refuse_images("this server was started without image input (--vision), so it cannot read videos")
-        if not self.dialect.video_pad:
+        if self.vision is not None and not self.dialect.video_pad:
             _refuse_images("this model reads no video")
         for item in items:
             if item["role"] == "system":
@@ -288,6 +291,8 @@ class ServicePrompt:
 
     def _video_state_check(self) -> None:
         """Refuse the video when the encoder process reads none (no FFmpeg found); the reason is its own."""
+        if self.vision is None:                        # no encoder to ask: _encode_media refuses
+            return
         state = getattr(self.vision, "video_state", lambda: None)() or "off its encoder has not said whether it reads video"
         if not state.startswith("on"):
             _refuse_images("this server cannot read video: " + state[4:].strip())
@@ -297,7 +302,7 @@ class ServicePrompt:
         `force` (frontend.forced_call): the opening of the call the reply must make.  Without thinking it ends the
         prompt; with thinking, run() writes it once the thinking is over.  `image_access`: what this request's
         connection may name as an image; without one, the remote policy."""
-        self.embeddings.path = None
+        self.embeddings.path, self.embeddings.counts = None, False
         kwargs = self.thinking_kwargs(kwargs)
         try:
             return self._prepare(messages, tools, kwargs, max_new, force, image_access or self.image_sources)
@@ -341,8 +346,6 @@ class ServicePrompt:
 
     def _check_images(self, messages, images) -> None:
         """Refuse, before rendering, a request whose images cannot reach the prompt."""
-        if self.vision is None:
-            _refuse_images("this server was started without image input (--vision), so it cannot read images")
         if images_of(m for m in messages if m.get("role") == "system"):
             _refuse_images("a system prompt cannot hold an image")
         if not all(images):
@@ -350,7 +353,7 @@ class ServicePrompt:
 
     def count_media_tokens(self, messages, tools, kwargs, force, image_access, media):
         """Count even an over-context prompt. No generation will consume the embeddings."""
-        self.embeddings.path = None
+        self.embeddings.path, self.embeddings.counts = None, True
         try:
             return len(self._prompt_ids(messages, tools, self.thinking_kwargs(kwargs), force, image_access, media))
         finally:
@@ -378,6 +381,11 @@ class ServicePrompt:
         if media:
             try:
                 results, ms = self._encode_media(media, images, videos, image_access)
+            except ContextOverflow as e:                # of the pictures alone: the text's tokens come on top
+                text = self.encode_prompt(messages, tools, kwargs, [""] * len(videos) if videos else None, force)
+                e.prompt += len(text) - len(images)
+                print(f"[server] error: {e}", flush=True)
+                raise
             except ValueError as e:                     # a refused image or video: the client gets the 400
                 kept = self._without_unreadable(messages, image_access) if retry else None
                 if kept is None:
@@ -596,11 +604,11 @@ class ServicePrompt:
         link expired, a format another server took, a video past the encoder's limits) would fail every later request.
         Those from the last user message on, when the model has not replied after them, are the turn being asked and keep
         the refusal, as does a source the server's policy refuses in any turn. The note is the same every turn, so a
-        reused prompt prefix stays valid."""
+        reused prompt prefix stays valid. A server without vision reads none of them."""
         replied = max((i for i, m in enumerate(messages[:-1]) if m.get("role") == "assistant"), default=-1)
         asked = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=-1)
         refusal_of: dict[tuple, ValueError | None] = {}
-        out, left_out = list(messages), False
+        out, left_out, unread = list(messages), False, 0
         for i, m in enumerate(messages[:max(asked, replied + 1)]):
             content = m.get("content")
             if not isinstance(content, list):
@@ -609,20 +617,31 @@ class ServicePrompt:
             for n, item in enumerate(parts):
                 if not isinstance(item, dict) or item.get("type") not in ("image", "video"):
                     continue
-                key = tuple(sorted(item.items()))         # a video's sampling is part of what is read
-                if key not in refusal_of:
-                    refusal_of[key] = self._unreadable(item, image_access)
-                e = refusal_of[key]
-                if e is None:
-                    continue
-                if str(e).startswith(POLICY):
-                    return None
-                why = e.log_line if isinstance(e, ImageRefused) else e
                 what, note = ("picture", OMITTED_IMAGE) if item["type"] == "image" else ("video", OMITTED_VIDEO)
-                print(f"[server] warning: an earlier {m.get('role')} {what} was left out of the prompt: {why}", flush=True)
+                if self.vision is None:
+                    # With no read there is no policy verdict: only a source every policy lets through is left out.
+                    source = item["source"]
+                    if not (image_access.local or isinstance(source, str) and source[:5].lower() == "data:"):
+                        return None
+                    unread += 1
+                else:
+                    key = tuple(sorted(item.items()))     # a video's sampling is part of what is read
+                    if key not in refusal_of:
+                        refusal_of[key] = self._unreadable(item, image_access)
+                    e = refusal_of[key]
+                    if e is None:
+                        continue
+                    if str(e).startswith(POLICY):
+                        return None
+                    why = e.log_line if isinstance(e, ImageRefused) else e
+                    print(f"[server] warning: an earlier {m.get('role')} {what} was left out of the prompt: {why}",
+                          flush=True)
                 parts[n] = {"type": "text", "text": note}
                 out[i] = {**m, "content": parts}
                 left_out = True
+        if unread:
+            print(f"[server] warning: earlier media was left out of the prompt ({unread} in all): this server was "
+                  "started without image input (--vision)", flush=True)
         return out if left_out else None
 
     def _unreadable(self, item, image_access) -> ValueError | None:
@@ -641,6 +660,9 @@ class ServicePrompt:
         """The request's images and videos read and encoded into one embeddings file in prompt order
         (self.embeddings.path); per item its result (an image's token count, a video's VideoRows), and the ms the
         encode took. A refusal is raised for the caller to log."""
+        if self.vision is None:
+            raise ValueError("this server was started without image input (--vision), so it cannot read "
+                             + ("images" if images else "videos"))
         from serve import service
         if service.DEBUG and images:
             from serve.engine.vision_debug import reporting
@@ -659,6 +681,13 @@ class ServicePrompt:
             with self.status_lock:
                 self.status["queued"] -= 1
 
+    def _too_long(self, rows: dict[int, int], images: list[bytes]) -> ContextOverflow | None:
+        """The refusal of a prompt whose pictures read so far (`rows` by place) do not fit the context, before the others are."""
+        ctx = self.engine.max_context
+        if 0 < ctx < sum(rows.values()) and len(rows) < len(images):
+            return pictures_error(rows, [image_size(data) or (0, 0) for data in images], ctx)
+        return None
+
     def _encode_items(self, media, images, videos, image_access):
         def encode() -> tuple[list, float]:
             started = time.monotonic()
@@ -672,7 +701,7 @@ class ServicePrompt:
             return results, (time.monotonic() - started) * 1000
 
         # before the fifo: a slow source must not hold the turn
-        with image_memo(self.vision):
+        with image_memo(self.vision, None if getattr(self.embeddings, "counts", False) else self._too_long):
             read = iter(self.vision.read(images, image_access)) if images else iter(())
             datas, video_bytes = [], 0
             for item in media:

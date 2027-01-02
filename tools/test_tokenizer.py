@@ -74,6 +74,23 @@ def make(tokens, merges, types, cap=None):
     return tk
 
 
+class MergeRanks(unittest.TestCase):
+    def test_merge_keys_share_the_vocabulary_strings(self):
+        tokens = ["alpha", "beta", "gamma", "世界"]
+        tk = T.Tokenizer(tokens, ["alpha beta", "beta gamma", "alpha 世界", "alpha beta"])
+        self.assertEqual(tk.ranks, {("alpha", "beta"): 3, ("beta", "gamma"): 1, ("alpha", "世界"): 2})
+        for left, right in tk.ranks:
+            self.assertIs(left, tokens[tk.ids[left]])
+            self.assertIs(right, tokens[tk.ids[right]])
+
+    def test_bad_merge_still_reports_its_position(self):
+        for bad in ("alpha missing", "missing beta"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "merge 1 names a token outside"):
+                T.Tokenizer(["alpha", "beta"], ["alpha beta", bad])
+        with self.assertRaisesRegex(ValueError, "merge 0 is not a pair"):
+            T.Tokenizer(["alpha", "beta"], ["alpha  beta"])
+
+
 class PieceMemo(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -118,6 +135,71 @@ class PieceMemo(unittest.TestCase):
         first = memo.encode(conv, parse_special=True)
         self.assertEqual(memo.encode(conv + "more", parse_special=True)[:len(first) - 1], first[:-1])
 
+    def test_goes_on_from_the_last_encoding(self):
+        memo, plain = make(*self.data), make(*self.data)
+        plain.KEPT_MIN = 1 << 40                             # never kept
+        mark = max(memo.special_tokens, key=len)
+        turn = mark + "hello world " * 12
+        conv = turn * 40
+        n = len(conv)
+        memo.encode(conv, parse_special=True).append(-1)     # the caller's list is its own
+        for text, plains, cuts in ((conv + turn, (), ()),
+                                   (conv[:n // 2] + "x" + conv[n // 2:], (), ()),                     # an edit
+                                   (conv[:20 * len(turn) + len(mark) - 1] + "x" + turn, (), ()),      # cut inside a literal
+                                   (conv + turn, [(10 * len(turn), 10 * len(turn) + 3)], ()),         # a literal is text now
+                                   (conv + turn, (), [5 * len(turn) + len(mark) + 2]), (conv, (), ())):
+            self.assertEqual(memo.encode(text, parse_special=True, plain=plains, cuts=cuts),
+                             plain.encode(text, parse_special=True, plain=plains, cuts=cuts))
+        for k in range(1, 4):
+            memo.encode(conv + turn * k, parse_special=True)
+        self.assertEqual(len(memo._resume(conv + turn * 4, memo._special_re, [], [])[1]), 43)
+        self.assertEqual(sum(e[0].startswith(conv) for e in memo._kept), 1)     # a growing chat holds one place
+        for i in range(20):
+            memo.encode(str(i) + conv, parse_special=True)
+        self.assertEqual(len(memo._kept), memo.KEPT_TEXTS)
+
+    def test_the_longest_shared_start_wins(self):
+        memo, plain = make(*self.data), make(*self.data)
+        plain.KEPT_MIN = 1 << 30
+        mark = max(memo.special_tokens, key=len)
+        start = mark + "hello " * 480 + mark + "user " * 10 + mark
+        for tag in "ABC":
+            memo.encode(start + tag + mark + "result " * 40 + mark, parse_special=True)
+        for tag, n in (("A", 4), ("X", 2)):
+            text = start + tag + mark + "result " * 40 + mark + "more"
+            self.assertEqual(len(memo._resume(text, memo._special_re, [], [])[1]), n)
+            self.assertEqual(memo.encode(text, parse_special=True), plain.encode(text, parse_special=True))
+
+    def test_empty_literal_is_not_a_resume_point(self):
+        data = synthetic(CORPUS * 2, extra=("",))
+        memo, plain = make(*data), make(*data)
+        plain.KEPT_MIN = 1 << 30
+        text = "z" * 2048
+        expected = plain.encode(text)
+        self.assertEqual(len(expected), 4097)
+        for _ in range(3):
+            self.assertEqual(memo.encode(text), expected)
+
+        # A real control token can still be reused alongside the empty literal.
+        chat = "<|im_start|>" + text
+        for suffix in ("", "more", "edited"):
+            self.assertEqual(memo.encode(chat + suffix, parse_special=True),
+                             plain.encode(chat + suffix, parse_special=True))
+        self.assertEqual(len(memo._resume(chat, memo._special_re, [], [])[1]), 1)
+
+    def test_marks_are_bounded_and_still_used(self):
+        mark, memo, plain = "<|im_end|>", make(*self.data), make(*self.data)
+        memo.KEPT_MARKS, plain.KEPT_MIN = 128, 1 << 30
+        text = ("hello world" + mark) * 1000
+        for more in ("", "one more" + mark, "and another"):
+            text += more
+            self.assertEqual(memo.encode(text, parse_special=True), plain.encode(text, parse_special=True))
+            self.assertEqual(len(memo._kept[0][4]), 128)
+        self.assertEqual(len(memo._resume(text, memo._special_re, [], [])[1]), 128)
+        memo._kept, memo.KEPT_CHARS = (), 1024                      # a text too long to keep collects none
+        memo.encode(text, parse_special=True)
+        self.assertEqual(memo._kept, ())
+
     def test_bounded(self):
         memo = make(*self.data, cap=5)
         plain = make(*self.data, cap=0)
@@ -133,6 +215,44 @@ class PieceMemo(unittest.TestCase):
         self.assertFalse(any(len(piece) >= 4096 for piece in memo._piece_ids))
         memo.encode("short")
         self.assertTrue(memo._piece_ids)
+
+    def test_keep_only_reusable_prefix_of_a_long_last_turn(self):
+        memo, fresh = make(*self.data), make(*self.data)
+        fresh.KEPT_MIN = 1 << 60
+        head = "<|im_start|>" + "shared prefix " * 180 + "<|im_end|>"
+        for suffix in ("x", "y", "x"):
+            text = head + "a" * 80 + suffix * 10000
+            plain = [(len(head) + 60, len(head) + 100)]
+            cuts = [len(head) + 30]
+            self.assertEqual(memo.encode(text, True, plain, cuts), fresh.encode(text, True, plain, cuts))
+            kept, _, spans, boundaries, marks, ids = memo._kept[0]
+            self.assertEqual(kept, text[:len(head) + memo._longest_special])
+            self.assertEqual((spans, boundaries), ([], []))
+            self.assertEqual(marks[-1], (len(head), len(ids)))
+            self.assertEqual(memo._resume(text, memo._special_re, plain, cuts)[0], ids)
+        self.assertEqual(len(memo._kept), 1)
+
+    def test_edits_before_a_capped_mark_recheck_spans_and_cuts(self):
+        memo, fresh = make(*self.data), make(*self.data)
+        memo.KEPT_MARKS, fresh.KEPT_MIN = 4, 1 << 60
+        turn = "hello world " * 50 + "<|im_end|>"
+        text = turn * 20
+        edge = 4 * len(turn)
+        for pos in (edge + 1, edge - 10, 5, edge):
+            plain = [(pos, pos + 2), (edge + 3000, edge + 3001)]
+            cuts = [pos + 1, edge + 2000]
+            self.assertEqual(memo.encode(text, True, plain, cuts), fresh.encode(text, True, plain, cuts))
+            kept, _, spans, boundaries, marks, ids = memo._kept[0]
+            end, count = marks[-1]
+            self.assertEqual((len(kept), len(ids)), (end + memo._longest_special, count))
+            self.assertEqual(spans, [(a, b) for a, b in plain if a < end])
+            self.assertEqual(boundaries, [c for c in cuts if c < end])
+
+    def test_piece_memo_keeps_immutable_ids(self):
+        memo = make(*self.data)
+        memo.encode("hello world")
+        self.assertTrue(memo._piece_ids)
+        self.assertTrue(all(isinstance(v, tuple) for v in memo._piece_ids.values()))
 
     def test_cached_lists_not_aliased(self):
         memo = make(*self.data)
@@ -154,9 +274,9 @@ class Threads(unittest.TestCase):
             self.seen.append(concurrent)
             return self.pattern.findall(text, concurrent=concurrent)
 
-        def finditer(self, text, concurrent=None):
+        def finditer(self, text, pos=0, concurrent=None):
             self.seen.append(concurrent)
-            return self.pattern.finditer(text, concurrent=concurrent)
+            return self.pattern.finditer(text, pos, concurrent=concurrent)
 
     def test_every_scan_holds_the_gil(self):
         tokens, merges, types = synthetic(CORPUS)
